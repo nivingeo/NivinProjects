@@ -1,0 +1,1235 @@
+import Foundation
+import SwiftUI
+
+/// A question or message with buttons.
+struct AppAlert: Identifiable {
+    struct Action { let label: String; var role: ButtonRole? = nil; let run: () -> Void }
+    let id = UUID()
+    let title: String
+    let message: String
+    var actions: [Action] = []
+}
+
+/// A list to choose from, with a search box.
+struct PickList: Identifiable {
+    let id = UUID()
+    let title: String
+    let items: [(String, String)]
+    var again: (() -> Void)? = nil
+    let pick: (Int) -> Void
+}
+
+/// What the hours sheet needs: the line, the days and what to do with the answer.
+struct HoursRequest: Identifiable {
+    let id = UUID()
+    let line: Line
+    let startDays: Set<Int>
+    var subtitle: String? = nil
+    var startHours: Double? = nil
+    var startTimes: Times? = nil
+    var footer: String? = nil
+    var withDesc = true
+    var descProject: String? = nil
+    /// A line added on the phone, which the sheet can take off again.
+    var removable: PendingLine? = nil
+    /// Hours, days, start and end times, and the description (nil when the sheet has no description box).
+    let done: (Double, Set<Int>, Times?, String?) -> Void
+}
+
+enum Sheet: Identifiable {
+    case addTime
+    case hours(HoursRequest)
+    case addLine(String)
+    case meetings
+    case settings
+    case typeEntry(String)
+    case pick(PickList)
+
+    var id: String {
+        switch self {
+        case .addTime: return "addTime"
+        case .hours(let r): return "hours" + r.id.uuidString
+        case .addLine(let k): return "addLine" + k
+        case .meetings: return "meetings"
+        case .settings: return "settings"
+        case .typeEntry: return "type"
+        case .pick(let p): return "pick" + p.id.uuidString
+        }
+    }
+}
+
+enum Screen {
+    case busy(String)
+    case login(String?)
+    case problem(String, retry: () -> Void, showPage: (() -> Void)?)
+    case week
+}
+
+enum ViewMode { case week, month }
+
+/// Everything the app knows and does. PSOhub's page is read and filled through PsoBridge.
+@MainActor
+final class AppModel: ObservableObject {
+    let bridge = PsoBridge()
+    let catalog = Catalog()
+    let drafts = Drafts()
+    let timeLog = TimeLog()
+    let descLog = DescLog()
+    let meetings = Meetings()
+    let dictation = Dictation()
+
+    @Published var screen: Screen = .busy("Opening PSOhub…")
+    @Published var state: PageState?
+    @Published var edits: [CellKey: Double] = [:]
+    @Published var pending: [PendingLine] = []
+    @Published var selectedDay = 0
+    @Published var showAll = false
+    @Published var mode: ViewMode = .week
+    @Published var month = DateUtil.startOfDay(Date())
+    @Published var sheet: Sheet?
+    @Published var alert: AppAlert?
+    @Published var toastText: String?
+    @Published var jobTitle: String?
+    @Published var jobStep = ""
+    @Published var jobCanStop = false
+    @Published var webMode = false
+    @Published var webHint = ""
+
+    private var draftsWeek: String?
+    private var draftsLoaded = false
+    private var reloadDrafts = false
+    private var triedAutoLogin = false
+    private var pulledThisLaunch = false
+    private var shownWeek: String?
+    private var pendingSelect: Date?
+    private var onWebDone: (() -> Void)?
+    private var toastToken = 0
+    var jobRunning: Bool { jobTitle != nil }
+    var lastLoad = Date.distantPast
+    var showingWeek: Bool { if case .week = screen { return true }; return false }
+
+    // MARK: - Messages
+
+    func toast(_ text: String) {
+        toastText = text
+        toastToken += 1
+        let t = toastToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.toastToken == t { self?.toastText = nil }
+        }
+    }
+
+    func say(_ title: String, _ text: String) {
+        alert = AppAlert(title: title, message: text, actions: [.init(label: "OK", run: {})])
+    }
+
+    func confirm(_ title: String, _ text: String, _ yes: String, destructive: Bool = false, _ action: @escaping () -> Void) {
+        alert = AppAlert(title: title, message: text, actions: [
+            .init(label: yes, role: destructive ? .destructive : nil, run: action),
+            .init(label: "Cancel", role: .cancel, run: {}),
+        ])
+    }
+
+    // MARK: - Opening PSOhub
+
+    func start() {
+        Task {
+            screen = .busy("Opening PSOhub…")
+            bridge.load()
+            let (s, ok) = await bridge.waitFor(40, until: { $0.login || $0.app })
+            guard ok, let s else {
+                screen = .problem("PSOhub didn't open. Check your internet connection.", retry: { [weak self] in self?.start() }, showPage: nil)
+                return
+            }
+            if s.app { await openTimesheet(); return }
+            if !triedAutoLogin, !Settings.email.isEmpty, let pw = Settings.password {
+                triedAutoLogin = true
+                await signIn(Settings.email, pw, remember: true)
+            } else {
+                screen = .login(nil)
+            }
+        }
+    }
+
+    func signIn(_ email: String, _ password: String, remember: Bool) async {
+        screen = .busy("Signing in…")
+        let r = await bridge.login(email, password)
+        guard r == "ok" else {
+            screen = .login("PSOhub's sign-in page looks different than expected (\(r ?? "no answer")). Use \"Sign in on PSOhub's page\".")
+            return
+        }
+        let (s, ok) = await bridge.waitFor(30, until: { $0.app || !$0.loginError.isEmpty })
+        if ok, let s, s.app {
+            Settings.email = email
+            Settings.password = remember ? password : nil
+            await openTimesheet()
+        } else if ok, let s {
+            screen = .login("PSOhub says: \(s.loginError)")
+        } else {
+            screen = .login("Sign-in didn't finish. Check your email and password, or use \"Sign in on PSOhub's page\".")
+        }
+    }
+
+    func openTimesheet() async {
+        screen = .busy("Opening your timesheet…")
+        var tries = 0
+        _ = await bridge.openTimesheets()
+        let (s, ok) = await bridge.waitFor(45, until: { $0.gridReady }, tick: { [weak self] s, elapsed in
+            // Nudge the page again every few seconds until the grid shows.
+            guard let self else { return }
+            if elapsed > Double(tries + 1) * 4 && tries < 8 {
+                tries += 1
+                if s?.login == true { return }
+                _ = await self.bridge.openTimesheets()
+            }
+        })
+        if ok, let s {
+            reloadDrafts = true
+            render(s)
+            if !pulledThisLaunch && Settings.pullOnSignIn {
+                pulledThisLaunch = true
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                if !jobRunning && showingWeek { await syncAll(auto: true) }
+            }
+        } else if s?.login == true {
+            screen = .login("You were signed out. Please sign in again.")
+        } else {
+            screen = .problem("Your timesheet didn't open. You can open it yourself on PSOhub's page and come back.",
+                              retry: { [weak self] in Task { await self?.openTimesheet() } },
+                              showPage: { [weak self] in
+                                  self?.showWeb("Open Time & Expenses > My Timesheets, then tap Back to app.") { Task { await self?.refresh() } }
+                              })
+        }
+    }
+
+    func refresh(_ message: String? = nil) async {
+        screen = .busy(message ?? "Loading the week…")
+        _ = await bridge.openTimesheets()
+        let (s, ok) = await bridge.waitFor(30, until: { $0.gridReady })
+        if ok, let s { reloadDrafts = true; render(s) } else { await openTimesheet() }
+    }
+
+    func changeWeek(_ dir: Int) {
+        Task {
+            let old = state?.weekLabel ?? ""
+            screen = .busy(dir < 0 ? "Previous week…" : "Next week…")
+            guard await bridge.week(dir) == "ok" else { await refresh(); return }
+            let (s, ok) = await bridge.waitFor(30, until: { $0.gridReady && $0.weekLabel != old })
+            if ok, let s { reloadDrafts = true; render(s) } else { await refresh() }
+        }
+    }
+
+    /// Opens the week starting `target`, one step at a time.
+    func goToWeek(_ target: Date) async -> PageState? {
+        screen = .busy("Opening the week of \(DateUtil.format(target, "d MMMM"))…")
+        var steps = 0
+        var cur = state
+        while true {
+            guard let s = cur, let shown = s.mondayDate, steps <= 26 else {
+                if let st = state { render(st) }
+                say("Couldn't reach that week", "Use the arrows to open the week, then try again.")
+                return nil
+            }
+            if DateUtil.daysBetween(shown, target) == 0 { render(s); return state }
+            steps += 1
+            let old = s.weekLabel
+            guard await bridge.week(shown > target ? -1 : 1) == "ok" else {
+                if let st = state { render(st) }
+                toast("PSOhub's week arrows didn't respond.")
+                return nil
+            }
+            let (ns, ok) = await bridge.waitFor(30, until: { $0.gridReady && $0.weekLabel != old })
+            guard ok, let ns else { await refresh(); return nil }
+            cur = ns
+        }
+    }
+
+    func signOut() {
+        confirm("Sign out?", "The app will forget your saved password.", "Sign out", destructive: true) { [weak self] in
+            guard let self else { return }
+            Task {
+                Settings.password = nil
+                self.triedAutoLogin = true
+                self.pulledThisLaunch = false
+                await self.bridge.clearSession()
+                self.edits.removeAll()
+                self.pending.removeAll()
+                self.draftsLoaded = false
+                self.state = nil
+                self.start()
+            }
+        }
+    }
+
+    // MARK: - PSOhub's own page
+
+    func showWeb(_ hint: String, done: @escaping () -> Void) {
+        webHint = hint
+        onWebDone = done
+        sheet = nil
+        webMode = true
+    }
+
+    func leaveWeb() {
+        webMode = false
+        let d = onWebDone
+        onWebDone = nil
+        if let d { d() } else { Task { await refresh() } }
+    }
+
+    func pressThenWeb(_ name: String, _ hint: String) {
+        Task {
+            guard await bridge.press(name) == "ok" else { toast("PSOhub doesn't show that button on this week."); return }
+            showWeb(hint) { [weak self] in Task { await self?.refresh() } }
+        }
+    }
+
+    func openPsoForSubmit() {
+        showWeb("This is PSOhub's own page. Submit for approval here. Tap Back to app when done.") { [weak self] in Task { await self?.refresh() } }
+    }
+
+    // MARK: - The week with the phone's own changes
+
+    func rowOf(_ p: PendingLine) -> Int { -((pending.firstIndex(where: { $0.id == p.id }) ?? -1) + 1) }
+    func pendingAt(_ row: Int) -> PendingLine? { row < 0 && -row - 1 < pending.count ? pending[-row - 1] : nil }
+    func pageOnly(_ s: PageState) -> PageState {
+        var c = s
+        c.groups = s.groups.filter { g in !g.lines.contains { $0.row < 0 } }
+        return c
+    }
+
+    func withPending(_ raw: PageState) -> PageState {
+        var base = pageOnly(raw)
+        if pending.isEmpty { return base }
+        let template = base.lines.first?.days ?? base.dayLabels.map { _ in DayCell(value: "", locked: false) }
+        for p in pending {
+            base.groups.append(LineGroup(title: p.title, lines: [
+                Line(row: rowOf(p), task: p.task, role: "Not in PSOhub yet", total: "",
+                     days: template.map { DayCell(value: "", locked: $0.locked) }),
+            ]))
+        }
+        return base
+    }
+
+    /// A name for each row that stays the same when the week is read again: heading, task and which copy.
+    func lineNames(_ s: PageState) -> [Int: String] {
+        var out: [Int: String] = [:]
+        var seen: [String: Int] = [:]
+        for g in s.groups {
+            for l in g.lines {
+                if l.row < 0 { if let p = pendingAt(l.row) { out[l.row] = "new:" + p.id }; continue }
+                let base = g.title + "|" + l.task
+                let n = (seen[base] ?? 0) + 1
+                seen[base] = n
+                out[l.row] = "\(base)#\(n)"
+            }
+        }
+        return out
+    }
+
+    func draftEntries(_ s: PageState) -> [DraftEntry] {
+        let names = lineNames(s)
+        return edits.sorted { ($0.key.row, $0.key.day) < ($1.key.row, $1.key.day) }
+            .compactMap { k, h in names[k.row].map { DraftEntry(line: $0, day: k.day, hours: h) } }
+    }
+
+    func persistDrafts(_ s: PageState) { drafts.save(s.weekMonday, pending, draftEntries(s)) }
+
+    /// Puts the phone's unsaved lines and hours for this week back on it.
+    func restoreDrafts(_ raw: PageState) -> PageState {
+        let (lines, entries) = drafts.load(raw.weekMonday)
+        pending = lines
+        let s = withPending(raw)
+        var rows: [String: Int] = [:]
+        for (r, n) in lineNames(s) { rows[n] = r }
+        edits.removeAll()
+        for e in entries {
+            guard let r = rows[e.line], let line = s.lines.first(where: { $0.row == r }), e.day < line.days.count else { continue }
+            let cell = line.days[e.day]
+            if !cell.locked && (r < 0 || abs(cell.hours - e.hours) > 0.001) { edits[CellKey(row: r, day: e.day)] = e.hours }
+        }
+        return s
+    }
+
+    /// Puts the phone's changes on the week, keeps them on the phone and shows the week.
+    func render(_ input: PageState) {
+        let s: PageState
+        if input.weekMonday != draftsWeek || reloadDrafts || !draftsLoaded {
+            draftsWeek = input.weekMonday; reloadDrafts = false; draftsLoaded = true
+            s = restoreDrafts(input)
+        } else {
+            s = withPending(input)
+            persistDrafts(s)
+        }
+        let mon = s.mondayDate
+        if s.weekMonday != shownWeek {
+            shownWeek = s.weekMonday
+            showAll = false
+            let want = pendingSelect ?? Date()
+            let idx = mon.map { DateUtil.daysBetween($0, want) } ?? -1
+            selectedDay = s.dayLabels.indices.contains(idx) ? idx : 0
+            if let mon, pendingSelect == nil { month = DateUtil.addDays(mon, selectedDay) }
+        } else if let ps = pendingSelect, let mon {
+            let idx = DateUtil.daysBetween(mon, ps)
+            if s.dayLabels.indices.contains(idx) { selectedDay = idx }
+        }
+        pendingSelect = nil
+        selectedDay = min(max(selectedDay, 0), max(s.dayLabels.count - 1, 0))
+        rememberTotals(s)
+        state = s
+        screen = .week
+        lastLoad = Date()
+    }
+
+    /// Re-draws the week after a change on the phone.
+    func redraw() { if let s = state { render(s) } }
+
+    var unsavedCount: Int {
+        edits.count + pending.filter { p in let r = rowOf(p); return !edits.keys.contains { $0.row == r } }.count +
+            dirtyDescs().filter { !edits.keys.contains(CellKey(row: $0.0.row, day: $0.1)) }.count
+    }
+
+    func blankLine(_ s: PageState, _ p: PendingLine) -> Line {
+        let template = s.lines.first { $0.row >= 0 }?.days ?? s.dayLabels.map { _ in DayCell(value: "", locked: false) }
+        return Line(row: Int.min, task: p.task, role: "", total: "", days: template.map { DayCell(value: "", locked: $0.locked) })
+    }
+
+    func cellHours(_ l: Line, _ d: Int) -> Double {
+        edits[CellKey(row: l.row, day: d)] ?? (d < l.days.count ? l.days[d].hours : 0)
+    }
+
+    func dayHours(_ s: PageState, _ d: Int) -> Double { s.lines.reduce(0) { $0 + cellHours($1, d) } }
+
+    func setHours(_ l: Line, _ d: Int, _ h: Double) {
+        guard d < l.days.count, !l.days[d].locked else { return }
+        let k = CellKey(row: l.row, day: d)
+        if abs(l.days[d].hours - h) < 0.001 { edits.removeValue(forKey: k) } else { edits[k] = h }
+    }
+
+    func step(_ l: Line, _ d: Int, up: Bool) {
+        let h = cellHours(l, d)
+        setHours(l, d, up ? min((h * 2 + 0.001).rounded(.down) / 2 + 0.5, 24) : max((h * 2 - 0.001).rounded(.up) / 2 - 0.5, 0))
+        redraw()
+    }
+
+    /// Sets the hours on the chosen days and keeps their start and end times on the phone.
+    func applyHours(_ s: PageState, _ l: Line, _ days: Set<Int>, _ hours: Double, _ t: Times?) {
+        for day in days {
+            setHours(l, day, hours)
+            if let mon = s.weekMonday { timeLog.put(mon, s.projectOf(l), l.task, day, hours > 0 ? t : nil) }
+        }
+        render(state ?? s)
+    }
+
+    /// The saved times of an entry, while they still match its hours.
+    func timesOf(_ s: PageState, _ l: Line, _ d: Int) -> Times? {
+        guard let mon = s.weekMonday, let t = timeLog.get(mon, s.projectOf(l), l.task, d) else { return nil }
+        return abs(t.hours - cellHours(l, d)) < 0.001 ? t : nil
+    }
+
+    func existingTimes(_ s: PageState, _ l: Line, _ days: Set<Int>) -> Times? {
+        for d in days.sorted() { if let t = timesOf(s, l, d) { return t } }
+        return nil
+    }
+
+    /// An entry's description: one changed on the phone first, else PSOhub's, else the last one kept here.
+    func descOf(_ s: PageState, _ l: Line, _ d: Int, project: String? = nil) -> String {
+        let fromCell = d < l.days.count ? l.days[d].desc : ""
+        guard let mon = s.weekMonday else { return fromCell }
+        let p = project ?? s.projectOf(l)
+        if descLog.isDirty(mon, p, l.task, d) { return descLog.get(mon, p, l.task, d) ?? "" }
+        let fromPso = l.row >= 0 ? fromCell : ""
+        return fromPso.isEmpty ? (descLog.get(mon, p, l.task, d) ?? "") : fromPso
+    }
+
+    func putDesc(_ s: PageState, _ project: String, _ l: Line, _ days: [Int], _ text: String) {
+        guard let mon = s.weekMonday else { return }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for d in days where descOf(s, l, d, project: project).trimmingCharacters(in: .whitespacesAndNewlines) != t {
+            descLog.put(mon, project, l.task, d, t)
+        }
+    }
+
+    /// Descriptions changed on the phone for lines on the week, on days that have hours.
+    func dirtyDescs(_ st: PageState? = nil, days: Set<Int>? = nil) -> [(Line, Int)] {
+        guard let s = st ?? state, let mon = s.weekMonday else { return [] }
+        return descLog.dirty(mon).compactMap { p, t, d in
+            if let days, !days.contains(d) { return nil }
+            return s.lines.first { $0.task == t && s.projectOf($0) == p && cellHours($0, d) > 0 }.map { ($0, d) }
+        }
+    }
+
+    func rememberTotals(_ s: PageState) {
+        guard let mon = s.mondayDate else { return }
+        for d in s.dayLabels.indices {
+            let saved = s.lines.reduce(0.0) { $0 + (d < $1.days.count ? $1.days[d].hours : 0) }
+            UserDefaults.standard.set(saved, forKey: "total|" + DateUtil.dayString(DateUtil.addDays(mon, d)))
+            let waiting = edits.keys.contains { $0.day == d } || !dirtyDescs(s, days: [d]).isEmpty
+            Reminders.record(DateUtil.addDays(mon, d), saved: saved, unsaved: waiting)
+        }
+    }
+
+    func knownHours(_ date: Date) -> Double? {
+        if let s = state, let mon = s.mondayDate {
+            let d = DateUtil.daysBetween(mon, date)
+            if s.dayLabels.indices.contains(d) { return dayHours(s, d) }
+        }
+        let k = "total|" + DateUtil.dayString(date)
+        return UserDefaults.standard.object(forKey: k) == nil ? nil : UserDefaults.standard.double(forKey: k)
+    }
+
+    func overfullDays(_ s: PageState) -> [Int] { s.dayLabels.indices.filter { dayHours(s, $0) > 24 } }
+
+    // MARK: - Lines added on the phone
+
+    private func has(_ text: String, _ part: String) -> Bool { part.isEmpty || text.range(of: part, options: .caseInsensitive) != nil }
+    private func same(_ a: String, _ b: String) -> Bool { a.caseInsensitiveCompare(b) == .orderedSame }
+
+    /// A line that's already on the week and can take p's hours, so PSOhub doesn't get it twice.
+    func matchOnWeek(_ p: PendingLine, _ raw: PageState, _ onDays: [Int]) -> Line? {
+        func free(_ l: Line) -> Bool {
+            onDays.allSatisfy { d in d < l.days.count && !l.days[d].locked && l.days[d].hours == 0 && edits[CellKey(row: l.row, day: d)] == nil }
+        }
+        var cands: [Line] = []
+        for g in raw.groups {
+            for l in g.lines where l.row >= 0 {
+                let ok: Bool
+                if p.isDirect { ok = same(g.title, p.kind) || same(l.task, p.kind) }
+                else {
+                    ok = !p.code.isEmpty && Rx("^\\s*" + NSRegularExpression.escapedPattern(for: p.code) + "\\b").test(l.task) &&
+                        (has(g.title, p.project) || has(l.task, p.project))
+                }
+                if ok { cands.append(l) }
+            }
+        }
+        return p.isDirect ? cands.first(where: free) : cands.first
+    }
+
+    /// Puts a line on this week on the phone only, with its hours if any. PSOhub gets it when Save is tapped.
+    func addPendingLine(_ p: PendingLine, _ hours: Double, _ days: Set<Int>, _ t: Times?, quiet: Bool = false, desc: String = "") {
+        guard let cur = state else { return }
+        let on = days.isEmpty ? [selectedDay] : days
+        let existing = pending.first { $0.sameAs(p) }
+        if existing == nil, let real = matchOnWeek(p, pageOnly(cur), []) {
+            if !desc.trimmingCharacters(in: .whitespaces).isEmpty { putDesc(cur, cur.projectOf(real), real, Array(on), desc) }
+            if hours > 0 { applyHours(cur, real, on, hours, t) }
+            if !quiet { toast("\(p.title) is already on this week" + (hours > 0 ? ", so the hours went there." : ".")) }
+            return
+        }
+        let line = existing ?? p
+        if existing == nil { pending.append(p) }
+        render(cur)
+        guard let ns = state, let row = ns.lines.first(where: { $0.row == rowOf(line) }) else { return }
+        if !desc.trimmingCharacters(in: .whitespaces).isEmpty { putDesc(ns, line.title, row, Array(on), desc) }
+        if hours > 0 { applyHours(ns, row, on, hours, t) }
+        if !quiet {
+            toast(existing != nil ? "Hours added to \(p.title). Tap Save to send them to PSOhub."
+                              : "\(p.title) added on this phone. Tap Save to send it to PSOhub.")
+        }
+    }
+
+    func removePending(_ p: PendingLine) {
+        guard let cur = state else { return }
+        let mon = cur.weekMonday
+        if let l = cur.lines.first(where: { $0.row == rowOf(p) }), let mon {
+            for d in l.days.indices {
+                timeLog.put(mon, cur.projectOf(l), l.task, d, nil)
+                descLog.forget(mon, cur.projectOf(l), l.task, d)
+            }
+        }
+        let keep = draftEntries(cur).filter { $0.line != "new:" + p.id }
+        pending.removeAll { $0.id == p.id }
+        drafts.save(mon, pending, keep)
+        reloadDrafts = true
+        render(pageOnly(cur))
+        toast("Removed \(p.title) from this phone.")
+    }
+
+    /// The row PSOhub added between two reads of the week.
+    func newLineIn(_ old: PageState, _ now: PageState, _ hint: String) -> Line? {
+        var seen: [String: Int] = [:]
+        for l in old.lines { seen[old.projectOf(l) + "|" + l.task, default: 0] += 1 }
+        let fresh = now.lines.filter { l in
+            let k = now.projectOf(l) + "|" + l.task
+            let c = seen[k] ?? 0
+            if c > 0 { seen[k] = c - 1; return false }
+            return true
+        }
+        let code = String(hint.trimmingCharacters(in: .whitespaces).split(separator: " ").first ?? "")
+        func fits(_ l: Line) -> Bool { !code.isEmpty && (has(l.task, code) || has(now.projectOf(l), code) || has(l.role, code)) }
+        return fresh.first(where: fits) ?? (fresh.count == 1 ? fresh[0] : nil)
+            ?? now.lines.last { fits($0) && $0.days.allSatisfy { $0.hours == 0 } }
+    }
+
+    /// Moves a phone line's hours onto `real`, the line PSOhub now has, and forgets the phone line.
+    func mergeInto(_ p: PendingLine, _ cur: PageState, _ ns: PageState, _ real: Line) {
+        let entries = draftEntries(cur)
+        let pid = "new:" + p.id
+        if let mon = cur.weekMonday {
+            for e in entries where e.line == pid {
+                if let t = timeLog.get(mon, p.title, p.task, e.day) { timeLog.put(mon, ns.projectOf(real), real.task, e.day, t) }
+            }
+            for d in cur.dayLabels.indices { descLog.move(mon, from: p.title, p.task, to: ns.projectOf(real), real.task, d) }
+        }
+        pending.removeAll { $0.id == p.id }
+        let realName = lineNames(pageOnly(ns))[real.row]
+        let moved = entries.compactMap { e -> DraftEntry? in
+            if e.line != pid { return e }
+            return realName.map { DraftEntry(line: $0, day: e.day, hours: e.hours) }
+        }
+        drafts.save(cur.weekMonday, pending, moved)
+        reloadDrafts = true
+        render(ns)
+    }
+
+    // MARK: - Running a step on PSOhub's page
+
+    /// Runs one job on PSOhub's page with a progress box. Nil when another job is still running.
+    func runJob(_ name: String, _ args: [String: Any], timeout: TimeInterval, title: String,
+                canStop: Bool = false) async -> Result<[String: Any], PsoBridge.JobError>? {
+        if jobRunning { toast("PSOhub is still busy with the last step. Try again in a moment."); return nil }
+        jobTitle = title
+        jobStep = ""
+        jobCanStop = canStop
+        let r = await bridge.runJob(name, args, timeout: timeout) { [weak self] step in
+            if !step.trimmingCharacters(in: .whitespaces).isEmpty { self?.jobStep = step }
+        }
+        jobTitle = nil
+        jobCanStop = false
+        return r
+    }
+
+    func stopJob() {
+        bridge.stopJob()
+        jobStep = "Stopping after this project…"
+    }
+
+    func formValue(_ r: [String: Any], _ name: String) -> String {
+        let fields = ((r["form"] as? [String: Any])?["fields"] as? [[String: Any]]) ?? []
+        return fields.first { $0.str("name") == name }?.str("value") ?? ""
+    }
+
+    /// Asks PSOhub for one list on its Add new line form and keeps it on the phone.
+    /// Returns the choices, and the customer PSOhub filled in for an internal line.
+    func loadOptions(kind: String, field: String, customer: String, project: String) async -> (opts: [String], customer: String?)? {
+        let tab = kind == "Internal" ? "Internal" : "Project"
+        var args: [String: Any] = ["kind": tab, "tab": tab, "field": field]
+        if !customer.isEmpty { args["customer"] = customer }
+        if !project.isEmpty && field == "Line ID" { args["project"] = project }
+        guard let res = await runJob("options", args, timeout: 90, title: "Loading \(field == "Line ID" ? "line ID" : field.lowercased()) list from PSOhub…") else { return nil }
+        switch res {
+        case .failure(let e):
+            say("PSOhub didn't finish", e.message + "\n\nTap ⟳ to reload the week and check it.")
+            return nil
+        case .success(let r):
+            var seen = Set<String>()
+            let opts = r.strings("options").filter { !Rx("^[-\\s]*$").test($0) && seen.insert($0).inserted }
+            var cust: String?
+            if customer.isEmpty && tab == "Internal" {
+                let c = formValue(r, "Customer")
+                if !c.trimmingCharacters(in: .whitespaces).isEmpty { cust = c; catalog.mergeCustomers("Internal", [c]) }
+            }
+            let c = cust ?? customer
+            switch field {
+            case "Customer": if !opts.isEmpty { catalog.mergeCustomers(tab, opts) }
+            case "Project": if !c.isEmpty && !opts.isEmpty { catalog.mergeProjects(tab, c, opts) }
+            default: if !opts.isEmpty { catalog.mergeLines(tab, c, project, opts, role: formValue(r, "Project role")) }
+            }
+            objectWillChange.send()
+            return (opts, cust)
+        }
+    }
+
+    // MARK: - Saving to PSOhub
+
+    func saveMenu() {
+        guard let s = state else { return }
+        let n = unsavedCount
+        if n == 0 { toast("Everything is saved in PSOhub."); return }
+        let day = selectedDay
+        let onDay = edits.keys.filter { $0.day == day }.count +
+            dirtyDescs(s, days: [day]).filter { edits[CellKey(row: $0.0.row, day: $0.1)] == nil }.count
+        var actions: [AppAlert.Action] = []
+        if onDay > 0 {
+            let name = day < s.dayLabels.count ? s.dayLabels[day] : "this day"
+            actions.append(.init(label: "Save \(name) only (\(onDay))") { [weak self] in self?.bulkSave([day]) })
+        }
+        actions.append(.init(label: "Save the whole week (\(n))") { [weak self] in self?.bulkSave(Set(s.dayLabels.indices)) })
+        actions.append(.init(label: "Cancel", role: .cancel, run: {}))
+        alert = AppAlert(title: "Save to PSOhub", message: "Nothing is submitted for approval.", actions: actions)
+    }
+
+    /// Adds the phone's new lines to PSOhub, then types in the hours for `days`, all in one go.
+    func bulkSave(_ days: Set<Int>) {
+        guard let s = state else { return }
+        let whole = days.count >= s.dayLabels.count
+        let lines = pending.filter { p in
+            let r = rowOf(p)
+            return edits.keys.contains { $0.row == r && days.contains($0.day) } || (whole && !edits.keys.contains { $0.row == r })
+        }
+        let count = edits.keys.filter { days.contains($0.day) }.count
+        let descN = dirtyDescs(s, days: days).count
+        if lines.isEmpty && count == 0 && descN == 0 { toast("Nothing to save on that day."); return }
+        let over = overfullDays(s).filter { days.contains($0) }
+        if !over.isEmpty {
+            say("Too many hours", over.map { s.dayLabels[$0] }.joined(separator: ", ") + " would be over 24 hours. Please fix it first.")
+            return
+        }
+        let scope = whole ? "the week of \(s.weekLabel)" : (days.first.flatMap { $0 < s.dayLabels.count ? s.dayLabels[$0] : nil } ?? "that day")
+        var msg = ""
+        if !lines.isEmpty {
+            msg += "Adds \(lines.count) new \(plural(lines.count, "line", "lines")) to PSOhub:\n"
+            for l in lines { msg += "• " + [l.title, l.isDirect ? "" : l.lineId].filter { !$0.isEmpty }.joined(separator: ", ") + "\n" }
+        }
+        if count > 0 { msg += (lines.isEmpty ? "" : "\n") + "Saves \(count) \(plural(count, "entry", "entries")) for \(scope).\n" }
+        if descN > 0 { msg += "Sends \(descN) \(plural(descN, "description", "descriptions")) through PSOhub's Edit description box.\n" }
+        msg += "\nNothing is submitted for approval."
+        let ids = lines.map { $0.id }
+        confirm("Save to PSOhub?", msg, "Save") { [weak self] in Task { await self?.runSave(ids, days) } }
+    }
+
+    private func runSave(_ ids: [String], _ days: Set<Int>) async {
+        for (i, id) in ids.enumerated() {
+            guard let p = pending.first(where: { $0.id == id }), let cur = state else { continue }
+            let raw = pageOnly(cur)
+            let r = rowOf(p)
+            if let hit = matchOnWeek(p, raw, edits.keys.filter { $0.row == r }.map { $0.day }) {
+                mergeInto(p, cur, raw, hit)
+                continue
+            }
+            let name = [p.title, p.isDirect ? "" : p.lineId].filter { !$0.isEmpty }.joined(separator: ", ")
+            let title = ids.count > 1 ? "Adding line \(i + 1) of \(ids.count) to PSOhub…" : "Adding the line to PSOhub…"
+            let res: Result<[String: Any], PsoBridge.JobError>?
+            if p.isDirect {
+                res = await runJob("direct", ["kind": p.kind], timeout: 60, title: title)
+            } else {
+                var args: [String: Any] = ["tab": p.tab.isEmpty ? "Project" : p.tab, "project": p.project, "line": p.lineId, "create": true]
+                if !p.customer.isEmpty { args["customer"] = p.customer }
+                res = await runJob("add", args, timeout: 120, title: title)
+            }
+            guard let res else { return }
+            if case .failure(let e) = res { await stopSave("PSOhub didn't add \(name): \(e.message)"); return }
+            screen = .busy("Loading the week…")
+            let (ns, ok) = await bridge.waitFor(20, until: { $0.gridReady && $0.lines.count > raw.lines.count })
+            guard ok, let ns else { await stopSave("PSOhub didn't show the new line \(name)."); return }
+            guard let l = newLineIn(raw, ns, p.isDirect ? p.kind : p.lineId) else {
+                // It's in PSOhub now, so don't add it again; its hours need entering on the week.
+                let keep = draftEntries(cur).filter { $0.line != "new:" + p.id }
+                pending.removeAll { $0.id == p.id }
+                drafts.save(cur.weekMonday, pending, keep)
+                await stopSave("PSOhub added \(name), but the app couldn't tell which row is new. Enter its hours on the week.")
+                return
+            }
+            mergeInto(p, cur, ns, l)
+        }
+        await saveDays(days)
+    }
+
+    private func stopSave(_ why: String) async {
+        reloadDrafts = true
+        await refresh()
+        say("Saving stopped", why + "\n\nYour hours are still on this phone. Tap Save to try again.")
+    }
+
+    /// Types the hours for `days` into PSOhub's grid, one at a time, then checks them.
+    private func saveDays(_ days: Set<Int>) async {
+        guard let s = state else { return }
+        let queue = edits.filter { days.contains($0.key.day) && $0.key.row >= 0 }
+            .sorted { ($0.key.row, $0.key.day) < ($1.key.row, $1.key.day) }.map { ($0.key, $0.value) }
+        var failed: [String] = []
+        if queue.isEmpty { await saveDescs(days, &failed, linesOnly: true); return }
+        screen = .busy("Saving \(queue.count) \(plural(queue.count, "entry", "entries"))…")
+        for (key, hours) in queue {
+            let r = await bridge.setCell(key.row, key.day, fmtHours(hours))
+            if r != "ok" { failed.append("\(describe(s, key)) (\(r ?? "no answer"))") }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        let (ns, ok) = await bridge.waitFor(10, until: { $0.gridReady })
+        guard ok, let ns else { await refresh(); return }
+        for (key, hours) in queue {
+            let got = ns.lines.first { $0.row == key.row }.flatMap { key.day < $0.days.count ? $0.days[key.day].hours : nil }
+            if let got, abs(got - hours) <= 0.001 {
+                edits.removeValue(forKey: key)
+            } else {
+                let label = describe(ns, key)
+                if !failed.contains(where: { $0.hasPrefix(label) }) { failed.append("\(label) (shows \(got.map(fmtHours) ?? "nothing"))") }
+            }
+        }
+        render(ns)
+        await saveDescs(days, &failed, linesOnly: false)
+    }
+
+    /// Sends the descriptions changed on the phone, one at a time, through PSOhub's Edit description box.
+    private func saveDescs(_ days: Set<Int>, _ failed: inout [String], linesOnly: Bool) async {
+        var sent = 0
+        if let s = state, let mon = s.weekMonday {
+            let work = dirtyDescs(s, days: days).filter { $0.0.row >= 0 }
+            for (i, (l, d)) in work.enumerated() {
+                let project = s.projectOf(l)
+                let text = descLog.get(mon, project, l.task, d) ?? ""
+                let title = work.count > 1 ? "Saving description \(i + 1) of \(work.count)…" : "Saving the description…"
+                let res = await runJob("describe", ["row": l.row, "day": d, "text": text], timeout: 45, title: title)
+                switch res {
+                case .success?: descLog.sent(mon, project, l.task, d); sent += 1
+                case .failure(let e)?: failed.append("Description, \(describe(s, CellKey(row: l.row, day: d))) (\(e.message))")
+                case nil: failed.append("Description, \(describe(s, CellKey(row: l.row, day: d))) (busy)")
+                }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+        }
+        if sent > 0 || linesOnly { reloadDrafts = true; await refresh() }
+        if failed.isEmpty {
+            let left = unsavedCount
+            let what = linesOnly && sent == 0 ? "The new lines are in PSOhub." : "Saved in PSOhub."
+            toast(what + (left > 0 ? " \(left) more \(plural(left, "change is", "changes are")) still on this phone."
+                                   : " Submit for approval there when the week is done."))
+        } else {
+            say("Some changes didn't save", failed.joined(separator: "\n") +
+                "\n\nThey're still on this phone. Tap Save to try again, or Open PSOhub to check them on PSOhub's own page.")
+        }
+    }
+
+    func describe(_ s: PageState, _ key: CellKey) -> String {
+        let l = s.lines.first { $0.row == key.row }
+        let day = key.day < s.dayLabels.count ? s.dayLabels[key.day] : "day \(key.day + 1)"
+        return "\(l.map { String($0.task.prefix(40)) } ?? "Line \(key.row + 1)"), \(day)"
+    }
+
+    func undoAll() {
+        let n = unsavedCount
+        confirm("Undo all?", "This drops the \(n) \(plural(n, "change", "changes")) kept on this phone for this week. PSOhub isn't touched.",
+                "Undo all", destructive: true) { [weak self] in
+            guard let self, let s = self.state else { return }
+            if let mon = s.weekMonday { for (p, t, d) in self.descLog.dirty(mon) { self.descLog.forget(mon, p, t, d) } }
+            self.edits.removeAll()
+            self.pending.removeAll()
+            self.render(self.pageOnly(s))
+        }
+    }
+
+    // MARK: - Lists from PSOhub
+
+    /// Reads customers, projects and line IDs from PSOhub and keeps them on the phone. Only what is missing is read,
+    /// unless `full` asks to read it all again. `auto` is the quiet pull after sign-in.
+    func syncAll(auto: Bool = false, full: Bool = false) async {
+        guard state != nil else { if !auto { toast("Open your timesheet first.") }; return }
+        let fresh = full || catalog.projectCount == 0
+        let recheck = auto && !fresh && catalog.complete
+        if recheck && Date().timeIntervalSince(catalog.updatedAt) < 3600 { return }
+        let linesBefore = catalog.lineCount, projectsBefore = catalog.projectCount
+        let title = full ? "Reading everything from PSOhub again…"
+            : fresh ? "Getting your customers, projects and line IDs from PSOhub…"
+            : recheck ? "Checking PSOhub for new projects…" : "Getting what's missing from PSOhub…"
+        func args(_ tab: String) -> [String: Any] {
+            if fresh { return ["tab": tab] }
+            var a = catalog.pullArgs(tab, recheck: recheck)
+            if recheck { a["fastOnly"] = true } else if !auto { a["refresh"] = true }
+            return a
+        }
+        func finish(_ note: String?) async {
+            await refresh("Loading the week…")
+            let newProjects = catalog.projectCount - projectsBefore, newLines = catalog.lineCount - linesBefore
+            if let note { say("Lists from PSOhub", note) }
+            else if fresh { toast("Saved \(catalog.projectCount) projects and \(catalog.lineCount) line IDs on this phone.") }
+            else if newProjects <= 0 && newLines <= 0 {
+                if !auto { toast("Everything is already on this phone: \(catalog.projectCount) projects, \(catalog.lineCount) line IDs.") }
+            } else {
+                toast("Added \(max(newProjects, 0)) projects and \(max(newLines, 0)) line IDs. \(catalog.projectCount) projects are on this phone.")
+            }
+        }
+        guard let res = await runJob("catalog", args("Project"), timeout: 15 * 60, title: title, canStop: true) else { return }
+        let r: [String: Any]
+        switch res {
+        case .failure(let e):
+            await refresh()
+            say(fresh ? "Lists didn't load" : "Some lists didn't load",
+                e.message + "\n\nWhat was already on the phone is kept. Try again from ⋯ > Pull everything from PSOhub.")
+            return
+        case .success(let v): r = v
+        }
+        _ = catalog.applyPull("Project", r, full: fresh || (r.bool("refreshed") && r.bool("fast")))
+        if r.bool("stopped") { await finish("Stopped. Everything read so far is kept, and the next pull carries on from there."); return }
+        var missed: [String] = [], kept: [String] = [], busy = 0
+        func collect(_ res: [String: Any], _ prefix: String) {
+            let why = res["why"] as? [String: Any]
+            for k in res.strings("skipped") {
+                var reason = (why?[k] as? String) ?? ""
+                if reason.hasPrefix("form: ") { reason = String(reason.dropFirst(6)) }
+                reason = reason.trimmingCharacters(in: .whitespaces)
+                missed.append(prefix + k + (reason.isEmpty ? "" : ": " + String(reason.prefix(90))))
+            }
+            kept += res.strings("kept").map { prefix + $0 }
+            busy += res.int("busy")
+        }
+        collect(r, "")
+        guard let res2 = await runJob("catalog", args("Internal"), timeout: 5 * 60, title: "Getting internal projects…", canStop: true) else { return }
+        switch res2 {
+        case .failure(let e):
+            await finish("Customer projects were saved, but internal projects didn't load: \(e.message)")
+        case .success(let r2):
+            _ = catalog.applyPull("Internal", r2, full: fresh || (r2.bool("refreshed") && r2.bool("fast")))
+            collect(r2, "Internal / ")
+            let n = missed.count
+            let busyNote = busy > 0 ? "PSOhub said it was busy \(busy) \(plural(busy, "time", "times")), so the app slowed down and waited. " : ""
+            let keptNote = kept.isEmpty ? "" :
+                "\(kept.count) \(plural(kept.count, "customer", "customers")) didn't answer this time, so the lists already on the phone were kept: " +
+                kept.prefix(6).joined(separator: ", ") + (kept.count > 6 ? " and \(kept.count - 6) more" : "") + "."
+            if n > 0 {
+                await finish("PSOhub didn't answer for \(n) \(plural(n, "item", "items")):\n" +
+                    missed.prefix(8).map { "• " + $0 }.joined(separator: "\n") + (n > 8 ? "\n…and \(n - 8) more" : "") +
+                    "\n\n" + busyNote + (keptNote.isEmpty ? "" : keptNote + "\n\n") + "Pull again later and the app reads only those.")
+            } else if !kept.isEmpty {
+                await finish(nil)
+                toast(busyNote + keptNote)
+            } else {
+                await finish(nil)
+            }
+        }
+    }
+
+    func refreshEverything() {
+        confirm("Read everything again?",
+                "This reads every customer, project and line ID from PSOhub again, to pick up new ones and drop old ones. It can take a few minutes. The lists on the phone stay until it finishes.",
+                "Read again") { [weak self] in Task { await self?.syncAll(full: true) } }
+    }
+
+    // MARK: - Calendar month
+
+    func openDate(_ date: Date) {
+        guard let s = state, let mon = s.mondayDate else { return }
+        let target = DateUtil.mondayOf(date)
+        if DateUtil.daysBetween(mon, target) == 0 {
+            let d = DateUtil.daysBetween(mon, date)
+            guard s.dayLabels.indices.contains(d) else {
+                toast("PSOhub shows \(s.dayLabels.first ?? "") to \(s.dayLabels.last ?? "") only. Use Open PSOhub for weekends.")
+                return
+            }
+            selectedDay = d; mode = .week; redraw()
+            return
+        }
+        pendingSelect = date
+        mode = .week
+        Task { _ = await goToWeek(target) }
+    }
+
+    /// Opens each week of the shown month in turn so the calendar can show its hours.
+    func loadMonth() {
+        guard let s = state, let back = s.mondayDate else { return }
+        let cal = DateUtil.cal
+        let first = cal.date(from: cal.dateComponents([.year, .month], from: month)) ?? month
+        let last = cal.date(byAdding: DateComponents(month: 1, day: -1), to: first) ?? first
+        var weeks: [Date] = []
+        var w = DateUtil.mondayOf(first)
+        while w <= last { weeks.append(w); w = DateUtil.addDays(w, 7) }
+        let keep = month
+        Task {
+            for wk in weeks { if await goToWeek(wk) == nil { return } }
+            _ = await goToWeek(back)
+            month = keep
+            mode = .month
+        }
+    }
+
+    // MARK: - Voice and typed entries
+
+    private var micHeld = false
+
+    func micDown() {
+        micHeld = true
+        Task {
+            if let why = await dictation.prepare() { toast(why); return }
+            // Let go while the iPhone was asking for access: don't start listening.
+            guard micHeld else { return }
+            dictation.start(done: { [weak self] heard in self?.handleSpoken(heard) },
+                            failed: { [weak self] why in self?.toast(why) })
+        }
+    }
+
+    func micUp() { micHeld = false; dictation.finish() }
+
+    func handleSpoken(_ heard: [String]) {
+        guard let first = heard.first else { return }
+        let best = heard.first(where: { VoiceParser.parse($0).hours != nil }) ?? first
+        guard Settings.useClaude, let key = Settings.claudeKey, !key.isEmpty else { handleEntry(best); return }
+        let cands = AiParser.candidates(state, catalog.items)
+        jobTitle = "Working it out with Claude…"
+        jobStep = "“\(best)”"
+        Task {
+            do {
+                let r = try await AiParser.ask(apiKey: key, spoken: best, today: Date(), candidates: cands)
+                jobTitle = nil
+                handleAi(r, best, cands)
+            } catch {
+                jobTitle = nil
+                let why = (error as? AiParser.Failure)?.message ?? "Claude couldn't be reached."
+                toast(why + " The app read it on the phone instead.")
+                handleEntry(best)
+            }
+        }
+    }
+
+    func handleEntry(_ text: String) { proceedEntry(VoiceParser.parse(text), text, nil) }
+
+    func handleAi(_ r: AiParser.Result, _ text: String, _ cands: [AiParser.Candidate]) {
+        let pick = r.candidate.flatMap { id in cands.first { $0.id == id } }
+            ?? (["absence", "holiday", "public_holiday"].contains(r.kind) ? cands.first(where: { $0.kind == r.kind }) : nil)
+        let phone = VoiceParser.parse(text)
+        let entry = VoiceParser.Entry(date: r.date ?? phone.date, project: pick?.project ?? phone.project, task: pick?.line ?? phone.task,
+                                      freeText: pick == nil ? phone.freeText : "", start: r.start ?? phone.start, end: r.end ?? phone.end,
+                                      hours: r.hours ?? phone.hours, heard: text)
+        proceedEntry(entry, text, pick)
+    }
+
+    func proceedEntry(_ entry: VoiceParser.Entry, _ text: String, _ pick: AiParser.Candidate?) {
+        guard entry.hours != nil else {
+            alert = AppAlert(title: "How many hours?",
+                             message: "I heard: “\(text)”\n\nI couldn't find the hours. Say a start and end time (10 AM to 4 PM) or a length (3 hours).",
+                             actions: [.init(label: "Edit text") { [weak self] in self?.sheet = .typeEntry(text) },
+                                       .init(label: "Cancel", role: .cancel, run: {})])
+            return
+        }
+        let date = entry.date ?? DateUtil.startOfDay(Date())
+        let target = DateUtil.mondayOf(date)
+        mode = .week
+        pendingSelect = date
+        if let cur = state?.mondayDate, DateUtil.daysBetween(cur, target) == 0, let s = state {
+            render(s)
+            chooseLine(entry, date, state ?? s, pick)
+            return
+        }
+        Task { if let s = await goToWeek(target) { chooseLine(entry, date, s, pick) } }
+    }
+
+    func chooseLine(_ entry: VoiceParser.Entry, _ date: Date, _ s: PageState, _ pick: AiParser.Candidate?) {
+        guard let monday = s.mondayDate else { return }
+        let day = DateUtil.daysBetween(monday, date)
+        guard s.dayLabels.indices.contains(day) else {
+            say("That day isn't shown", "PSOhub shows \(s.dayLabels.first ?? "") to \(s.dayLabels.last ?? "") here. For weekend hours, switch to Full Week in Open PSOhub.")
+            return
+        }
+        if let pick {
+            if let l = AiParser.lineFor(pick, s) { confirmEntry(entry, day, l, s); return }
+            if offerAddLine(entry, day, pick, s) { return }
+        }
+        if s.lines.isEmpty {
+            say("No lines on this week yet", "Copy last week or add a line from the ⋯ menu first, then speak the entry again.")
+            return
+        }
+        let matches = VoiceParser.match(entry, s.groups)
+        if let best = matches.first, best.1 >= 0.5, matches.count == 1 || matches[1].1 <= best.1 - 0.15 {
+            confirmEntry(entry, day, best.0, s)
+        } else {
+            pickLine(entry, day, s, matches.map { $0.0 })
+        }
+    }
+
+    func pickLine(_ entry: VoiceParser.Entry, _ day: Int, _ s: PageState, _ ranked: [Line]) {
+        var seen = Set<Int>()
+        let order = (ranked + s.lines).filter { seen.insert($0.row).inserted }
+        let said = entry.searchText.isEmpty ? "no project or task" : entry.searchText
+        sheet = .pick(PickList(title: "Which task? (heard: \(said))", items: order.map { ($0.task, String(s.projectOf($0).prefix(50))) }) { [weak self] i in
+            self?.confirmEntry(entry, day, order[i], s)
+        })
+    }
+
+    func confirmEntry(_ entry: VoiceParser.Entry, _ day: Int, _ line: Line, _ s: PageState) {
+        guard day < line.days.count, !line.days[day].locked else {
+            say("That day is locked", "PSOhub has locked \(day < s.dayLabels.count ? s.dayLabels[day] : "that day") on \(line.task) (approved or invoiced).")
+            return
+        }
+        guard let hours = entry.hours else { return }
+        let group = s.projectOf(line)
+        let existing = edits[CellKey(row: line.row, day: day)] ?? line.days[day].hours
+        var msg = "Heard: “\(entry.heard)”\n\n\(s.dayLabels[day])\n\(group)\n\(line.task)\n"
+        if let a = entry.start, let b = entry.end { msg += "\(VoiceParser.clockText(a)) to \(VoiceParser.clockText(b)) = " }
+        msg += "\(shortHours(hours)) h"
+        if existing > 0 && abs(existing - hours) > 0.001 { msg += "\n\nThis replaces the \(shortHours(existing)) h already there." }
+        if entry.start != nil { msg += "\n\nPSOhub keeps the hours. The start and end times stay on this phone." }
+        msg += "\n\nIt stays on this phone until you tap Save."
+        alert = AppAlert(title: "Add these hours?", message: msg, actions: [
+            .init(label: "Add") { [weak self] in
+                guard let self else { return }
+                self.edits[CellKey(row: line.row, day: day)] = hours
+                if let m = s.weekMonday { self.timeLog.put(m, s.projectOf(line), line.task, day, Times.fromHours(entry.start, entry.end)) }
+                self.render(self.state ?? s)
+                self.toast("Added on this phone. Tap Save to send it to PSOhub.")
+            },
+            .init(label: "Other task") { [weak self] in self?.pickLine(entry, day, s, VoiceParser.match(entry, s.groups).map { $0.0 }) },
+            .init(label: "Cancel", role: .cancel, run: {}),
+        ])
+    }
+
+    /// Claude picked a line that isn't on the week: offer to add it first. False falls back to matching.
+    func offerAddLine(_ entry: VoiceParser.Entry, _ day: Int, _ pick: AiParser.Candidate, _ s: PageState) -> Bool {
+        let direct: String? = ["absence": "Absence", "holiday": "Holiday", "public_holiday": "Public Holiday"][pick.kind]
+        if direct == nil && (pick.onWeek || pick.project.isEmpty || pick.line.isEmpty) { return false }
+        let hours = entry.hours.map { "\(shortHours($0)) h" } ?? "the hours"
+        let dayName = day < s.dayLabels.count ? s.dayLabels[day] : "that day"
+        alert = AppAlert(title: "Add this line first?",
+                         message: "\(pick.label)\n\nThis line isn't on the week of \(s.weekLabel) yet. The app adds it on this phone and shows you \(hours) on \(dayName). It goes to PSOhub when you tap Save.",
+                         actions: [
+            .init(label: "Add line") { [weak self] in
+                guard let self else { return }
+                let internal = pick.kind == "internal"
+                let p = direct.map { PendingLine.create($0) } ??
+                    PendingLine.create(internal ? "Internal" : "Project", tab: internal ? "Internal" : "Project",
+                                       customer: pick.customer, project: pick.project, lineId: pick.line)
+                self.addPendingLine(p, 0, [], nil, quiet: true)
+                guard let ns = self.state else { return }
+                if let l = AiParser.lineFor(pick, ns) { self.confirmEntry(entry, day, l, ns) }
+                else { self.pickLine(entry, day, ns, VoiceParser.match(entry, ns.groups).map { $0.0 }) }
+            },
+            .init(label: "Pick a line") { [weak self] in
+                if s.lines.isEmpty { self?.say("No lines on this week yet", "Add a line from the ⋯ menu first.") }
+                else { self?.pickLine(entry, day, s, VoiceParser.match(entry, s.groups).map { $0.0 }) }
+            },
+            .init(label: "Cancel", role: .cancel, run: {}),
+        ])
+        return true
+    }
+
+    // MARK: - Meetings
+
+    struct MeetTarget: Hashable { let key: String; let title: String; let sub: String; let head: String; let line: String }
+
+    func meetTargets(_ s: PageState) -> [MeetTarget] {
+        var out: [MeetTarget] = []
+        var seen = Set<String>()
+        for g in s.groups where !directKinds.contains(g.title) {
+            for l in g.lines {
+                let k = "week:" + g.title + "|" + l.task
+                if seen.insert(k).inserted { out.append(MeetTarget(key: k, title: l.task, sub: "On this week · " + g.title, head: g.title, line: l.task)) }
+            }
+        }
+        let onWeek = Set(out.map { $0.head.lowercased() + "|" + $0.line.lowercased() })
+        for item in catalog.items where !item.project.isEmpty {
+            for ln in item.lines {
+                let kind = item.tab == "Internal" ? "Internal" : "Project"
+                let p = PendingLine(id: "", kind: kind, tab: item.tab, customer: item.customer, project: item.project, lineId: ln)
+                if onWeek.contains(p.title.lowercased() + "|" + ln.lowercased()) || pending.contains(where: { $0.sameAs(p) }) { continue }
+                let k = "new:" + jsonString(p.json)
+                if seen.insert(k).inserted {
+                    out.append(MeetTarget(key: k, title: ln, sub: (kind == "Internal" ? "Internal · " : "") + p.title + " · new line", head: p.title, line: ln))
+                }
+            }
+        }
+        return out
+    }
+
+    func suggest(_ m: Meeting, _ targets: [MeetTarget]) -> MeetTarget? {
+        if let k = meetings.lineFor(m.title), let t = targets.first(where: { $0.key == k }) { return t }
+        let week = targets.filter { $0.key.hasPrefix("week:") }, list = targets.filter { $0.key.hasPrefix("new:") }
+        if let i = MeetingMatch.best(m.title, week.map { ($0.head, $0.line) }) { return week[i] }
+        if let i = MeetingMatch.best(m.title, list.map { ($0.head, $0.line) }) { return list[i] }
+        return nil
+    }
+
+    /// Puts the chosen meetings' hours on the week, adding up meetings on the same line and day.
+    func addMeetings(_ pick: [Meeting], _ targetOf: [String: String]) {
+        guard let cur = state, let mon = cur.mondayDate, let week = cur.weekMonday else { return }
+        for m in pick {
+            guard let k = targetOf[m.key], k.hasPrefix("new:"), let o = jsonObject(String(k.dropFirst(4))) else { continue }
+            let p = PendingLine.from(o)
+            if !pending.contains(where: { $0.sameAs(p) }) && matchOnWeek(p, pageOnly(cur), []) == nil { pending.append(p) }
+        }
+        render(cur)
+        guard let s = state else { return }
+        func lineFor(_ k: String) -> Line? {
+            if k.hasPrefix("week:") {
+                let rest = String(k.dropFirst(5))
+                guard let bar = rest.firstIndex(of: "|") else { return nil }
+                let head = String(rest[..<bar]), task = String(rest[rest.index(after: bar)...])
+                return s.lines.first { s.projectOf($0) == head && $0.task == task }
+            }
+            guard let o = jsonObject(String(k.dropFirst(4))) else { return nil }
+            let p = PendingLine.from(o)
+            if let e = pending.first(where: { $0.sameAs(p) }) { return s.lines.first { $0.row == rowOf(e) } }
+            return matchOnWeek(p, pageOnly(s), [])
+        }
+        var slots: [CellKey: (Line, [Meeting])] = [:]
+        var order: [CellKey] = []
+        var skipped = 0
+        for m in pick {
+            guard let k = targetOf[m.key] else { continue }
+            let d = DateUtil.daysBetween(mon, m.begin)
+            guard let l = lineFor(k), s.dayLabels.indices.contains(d), d < l.days.count, !l.days[d].locked else { skipped += 1; continue }
+            let key = CellKey(row: l.row, day: d)
+            if slots[key] == nil { order.append(key); slots[key] = (l, []) }
+            slots[key]?.1.append(m)
+        }
+        var total = 0.0
+        var added: [String] = []
+        let cal = DateUtil.cal
+        for key in order {
+            guard let (line, ms) = slots[key] else { continue }
+            let minutes = ms.reduce(0) { $0 + $1.minutes }
+            let h = (Double(minutes) / 15).rounded() * 0.25
+            if h <= 0 { continue }
+            let before = cellHours(line, key.day)
+            setHours(line, key.day, before + h)
+            var t: Times?
+            if ms.count == 1, before == 0 {
+                let a = cal.dateComponents([.hour, .minute], from: ms[0].begin), b = cal.dateComponents([.hour, .minute], from: ms[0].end)
+                t = Times(start: (a.hour ?? 0) * 60 + (a.minute ?? 0), end: (b.hour ?? 0) * 60 + (b.minute ?? 0))
+            }
+            timeLog.put(week, s.projectOf(line), line.task, key.day, t)
+            if descOf(s, line, key.day).trimmingCharacters(in: .whitespaces).isEmpty {
+                var seenT = Set<String>()
+                let titles = ms.map { $0.title.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && seenT.insert($0).inserted }.joined(separator: "; ")
+                if !titles.isEmpty { putDesc(s, s.projectOf(line), line, [key.day], String(titles.prefix(500))) }
+            }
+            total += h
+            for m in ms { added.append(m.key); if let k = targetOf[m.key] { meetings.remember(m.title, k) } }
+        }
+        meetings.markAdded(week, added)
+        render(s)
+        let n = added.count
+        toast(n == 0 ? "No meetings were added. Their days may be locked or outside this week."
+              : "Added \(n) \(plural(n, "meeting", "meetings")) (\(shortHours(total)) h) on this phone. Tap Save to send them to PSOhub." +
+                (skipped > 0 ? " \(skipped) skipped: locked day or line not found." : ""))
+    }
+
+    // MARK: - Coming back to the app
+
+    func becameActive() {
+        Reminders.schedule()
+        guard state != nil, showingWeek, !jobRunning, !dictation.listening, !webMode, sheet == nil,
+              Date().timeIntervalSince(lastLoad) > 5 * 60 else { return }
+        Task { await refresh("Getting the latest from PSOhub…") }
+    }
+
+    // MARK: - Opening the hours sheet
+
+    /// The hours sheet for a line on the week, on `days`.
+    func editHours(_ l: Line, days: Set<Int>? = nil) {
+        guard let s = state else { return }
+        let on = days ?? [selectedDay]
+        let first = on.min() ?? selectedDay
+        sheet = .hours(HoursRequest(
+            line: l, startDays: on, subtitle: s.projectOf(l),
+            startHours: first < l.days.count ? cellHours(l, first) : 0,
+            startTimes: existingTimes(s, l, on),
+            descProject: s.projectOf(l),
+            removable: pendingAt(l.row)
+        ) { [weak self] h, d, t, desc in
+            guard let self, let cur = self.state else { return }
+            let line = cur.lines.first { $0.row == l.row } ?? l
+            if let desc { self.putDesc(cur, cur.projectOf(line), line, Array(d), desc) }
+            self.applyHours(cur, line, d, h, t)
+        })
+    }
+
+    /// The hours sheet for a line that isn't on the week yet. Done puts it on the week on this phone.
+    func takeNew(_ p: PendingLine) {
+        guard let s = state else { return }
+        if let real = matchOnWeek(p, pageOnly(s), []) { editHours(real); return }
+        if let e = pending.first(where: { $0.sameAs(p) }), let l = s.lines.first(where: { $0.row == rowOf(e) }) { editHours(l); return }
+        sheet = .hours(HoursRequest(
+            line: blankLine(s, p), startDays: [selectedDay], subtitle: "\(p.title) · new on this week",
+            descProject: p.title
+        ) { [weak self] h, d, t, desc in
+            self?.addPendingLine(p, h, d, t, desc: desc ?? "")
+        })
+    }
+}

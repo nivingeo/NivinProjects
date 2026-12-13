@@ -1,0 +1,337 @@
+import Foundation
+import Security
+
+/// One project on PSOhub's Add new line form, with the line IDs it offers.
+struct CatalogItem: Hashable {
+    var tab: String
+    var customer: String
+    var project: String
+    var lines: [String]
+    var tasks: [String] = []
+    var role = ""
+    /// True once its line IDs were read from PSOhub (even if there are none).
+    var read: Bool
+
+    init(tab: String, customer: String, project: String, lines: [String], tasks: [String] = [], role: String = "", read: Bool? = nil) {
+        self.tab = tab; self.customer = customer; self.project = project; self.lines = lines
+        self.tasks = tasks; self.role = role; self.read = read ?? !lines.isEmpty
+    }
+
+    var json: [String: Any] {
+        ["tab": tab, "customer": customer, "project": project, "lines": lines, "tasks": tasks, "role": role, "read": read]
+    }
+
+    static func from(_ o: [String: Any], tabDefault: String = "Project") -> CatalogItem {
+        let lines = o.strings("lines")
+        let tab = o.str("tab")
+        return CatalogItem(tab: tab.isEmpty ? tabDefault : tab, customer: o.str("customer"), project: o.str("project"),
+                           lines: lines, tasks: o.strings("tasks"), role: o.str("role"),
+                           read: o["read"] == nil ? !lines.isEmpty : o.bool("read"))
+    }
+
+    var key: String { tab + "|" + customer + "|" + project }
+}
+
+private let defaults = UserDefaults.standard
+
+/**
+ The customers, projects and line IDs PSOhub offers, kept on the phone so the
+ pickers open at once and nothing is read twice. A pull reads only what is missing.
+ */
+final class Catalog {
+    private(set) var items: [CatalogItem] = []
+    private var projectsRead: Set<String>
+    private var byKey: [String: CatalogItem] = [:]
+    private var projectsBy: [String: [String]] = [:]
+    private var customersBy: [String: [String]] = [:]
+    private var searchText: [String: String] = [:]
+
+    private static let file: URL = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("catalog.json")
+    }()
+
+    init() {
+        projectsRead = Set(defaults.stringArray(forKey: "cat.projects_read") ?? [])
+        if let d = try? Data(contentsOf: Catalog.file),
+           let a = (try? JSONSerialization.jsonObject(with: d)) as? [[String: Any]] {
+            items = a.map { CatalogItem.from($0) }
+        }
+        reindex()
+    }
+
+    private func key(_ tab: String, _ customer: String) -> String { tab + "|" + customer }
+
+    private func markProjectsRead(_ keys: [String], replace: Bool = false) {
+        projectsRead = replace ? Set(keys) : projectsRead.union(keys)
+        defaults.set(Array(projectsRead), forKey: "cat.projects_read")
+    }
+
+    private func reindex() {
+        var k: [String: CatalogItem] = [:]
+        var pb: [String: [String]] = [:]
+        var st: [String: String] = [:]
+        for it in items where !it.project.isEmpty {
+            if k[it.key] == nil { k[it.key] = it }
+            let ck = key(it.tab, it.customer)
+            if !(pb[ck] ?? []).contains(it.project) { pb[ck, default: []].append(it.project) }
+            st[it.key] = (it.customer + " " + it.project + " " + it.lines.joined(separator: " ")).lowercased()
+        }
+        byKey = k; projectsBy = pb; searchText = st
+        var cb: [String: [String]] = [:]
+        for tab in ["Project", "Internal"] {
+            let saved = defaults.stringArray(forKey: "cat.customers_" + tab) ?? []
+            var seen = Set<String>()
+            cb[tab] = (saved + items.filter { $0.tab == tab }.map { $0.customer })
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && seen.insert($0).inserted }
+        }
+        customersBy = cb
+    }
+
+    private func store() {
+        reindex()
+        if let d = try? JSONSerialization.data(withJSONObject: items.map { $0.json }) { try? d.write(to: Catalog.file, options: .atomic) }
+        defaults.set(Date().timeIntervalSince1970, forKey: "cat.updated")
+    }
+
+    var updatedAt: Date { Date(timeIntervalSince1970: defaults.double(forKey: "cat.updated")) }
+
+    func customerDone(_ tab: String, _ customer: String) -> Bool {
+        projectsRead.contains(key(tab, customer)) &&
+            items.filter { $0.tab == tab && $0.customer == customer && !$0.project.isEmpty }.allSatisfy { $0.read }
+    }
+
+    /// What to ask PSOhub for: only what's missing, or with recheck every project list again.
+    func pullArgs(_ tab: String, recheck: Bool = false) -> [String: Any] {
+        let custs = customers(tab)
+        let done = recheck ? [] : custs.filter { customerDone(tab, $0) }
+        var known: [String: Any] = [:]
+        for c in custs where !done.contains(c) {
+            let read = items.filter { $0.tab == tab && $0.customer == c && !$0.project.isEmpty && $0.read }.map { $0.project }
+            if !read.isEmpty { known[c] = read }
+        }
+        return ["tab": tab, "done": done, "known": known]
+    }
+
+    var complete: Bool {
+        ["Project", "Internal"].allSatisfy { tab in
+            let c = customers(tab)
+            return !c.isEmpty && c.allSatisfy { customerDone(tab, $0) }
+        }
+    }
+
+    /// Saves one tab of a pull. full means PSOhub was read from scratch, so anything it no longer lists is dropped.
+    @discardableResult
+    func applyPull(_ tab: String, _ result: [String: Any], full: Bool) -> Int {
+        let fresh = Catalog.parseJob(result)
+        let before = items.filter { $0.tab == tab }.reduce(0) { $0 + $1.lines.count }
+        let custs = result.strings("customers")
+        let opened = result["projectsOf"] as? [String: Any]
+        let clean = !result.bool("stopped") && ((result["skipped"] as? [Any])?.isEmpty ?? true)
+        var keep = items
+        if let opened {
+            for (c, v) in opened {
+                let listed = Set(((v as? [Any]) ?? []).compactMap { $0 as? String })
+                keep = keep.filter { !($0.tab == tab && $0.customer == c && ($0.project.isEmpty || !listed.contains($0.project))) } +
+                    listed.filter { p in !keep.contains { $0.tab == tab && $0.customer == c && $0.project == p } }
+                        .map { CatalogItem(tab: tab, customer: c, project: $0, lines: [], read: false) }
+            }
+        }
+        if full && clean && !custs.isEmpty { keep = keep.filter { $0.tab != tab || custs.contains($0.customer) } }
+        let keys = Set(fresh.map { $0.key })
+        items = keep.filter { !keys.contains($0.key) } + fresh
+        if !custs.isEmpty {
+            let known = Set(items.filter { $0.tab == tab }.map { $0.customer })
+            items += custs.filter { !known.contains($0) }.map { CatalogItem(tab: tab, customer: $0, project: "", lines: [], read: false) }
+            defaults.set(custs, forKey: "cat.customers_" + tab)
+        }
+        let readNow = (opened?.keys.map { key(tab, $0) }) ?? []
+        if full && clean { markProjectsRead(projectsRead.filter { !$0.hasPrefix(tab + "|") } + readNow, replace: true) }
+        else { markProjectsRead(readNow) }
+        store()
+        return max(items.filter { $0.tab == tab }.reduce(0) { $0 + $1.lines.count } - before, 0)
+    }
+
+    func mergeCustomers(_ tab: String, _ customers: [String]) {
+        let known = Set(items.filter { $0.tab == tab }.map { $0.customer })
+        items = items.filter { $0.tab != tab || customers.contains($0.customer) || !$0.project.isEmpty } +
+            customers.filter { !known.contains($0) }.map { CatalogItem(tab: tab, customer: $0, project: "", lines: []) }
+        defaults.set(customers, forKey: "cat.customers_" + tab)
+        store()
+    }
+
+    func mergeProjects(_ tab: String, _ customer: String, _ projects: [String]) {
+        var have: [String: CatalogItem] = [:]
+        for it in items where it.tab == tab && it.customer == customer && !it.project.isEmpty { have[it.project] = it }
+        items = items.filter { !($0.tab == tab && $0.customer == customer) } +
+            projects.map { have[$0] ?? CatalogItem(tab: tab, customer: customer, project: $0, lines: [], read: false) }
+        markProjectsRead([key(tab, customer)])
+        store()
+    }
+
+    func mergeLines(_ tab: String, _ customer: String, _ project: String, _ lines: [String], role: String = "") {
+        let old = items.first { $0.tab == tab && $0.customer == customer && $0.project == project }
+        let fresh = CatalogItem(tab: tab, customer: customer, project: project, lines: lines, tasks: old?.tasks ?? [],
+                                role: role.isEmpty ? (old?.role ?? "") : role, read: true)
+        items = items.filter { $0 != old && !($0.tab == tab && $0.customer == customer && $0.project.isEmpty) } + [fresh]
+        store()
+    }
+
+    func customers(_ tab: String) -> [String] { customersBy[tab] ?? [] }
+    func projects(_ tab: String, _ customer: String) -> [String] { projectsBy[key(tab, customer)] ?? [] }
+    func item(_ tab: String, _ customer: String, _ project: String) -> CatalogItem? { byKey[tab + "|" + customer + "|" + project] }
+
+    /// Projects whose customer, name or line IDs hold every word of the query.
+    func search(_ query: String) -> [CatalogItem] {
+        let words = query.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return items.filter { it in
+            !it.project.isEmpty && (words.isEmpty || (searchText[it.key].map { t in words.allSatisfy { t.contains($0) } } ?? false))
+        }
+    }
+
+    var lineCount: Int { items.reduce(0) { $0 + $1.lines.count } }
+    var projectCount: Int { items.filter { !$0.project.isEmpty }.count }
+    var customerCount: Int { ["Project", "Internal"].reduce(0) { $0 + customers($1).count } }
+    var missingCount: Int { ["Project", "Internal"].reduce(0) { n, tab in n + customers(tab).filter { !customerDone(tab, $0) }.count } }
+
+    static func parseJob(_ result: [String: Any]?) -> [CatalogItem] {
+        guard let r = result, let a = r["items"] as? [[String: Any]] else { return [] }
+        let tab = r.str("tab").isEmpty ? "Project" : r.str("tab")
+        return a.map { CatalogItem.from($0, tabDefault: tab) }
+    }
+}
+
+/// Unsaved hours and new lines, kept on the phone per week until they are saved to PSOhub.
+final class Drafts {
+    func load(_ week: String?) -> ([PendingLine], [DraftEntry]) {
+        guard let week, let o = jsonObject(defaults.string(forKey: "draft|" + week)) else { return ([], []) }
+        let lines = ((o["lines"] as? [[String: Any]]) ?? []).map { PendingLine.from($0) }
+        let entries = ((o["entries"] as? [[String: Any]]) ?? []).map {
+            DraftEntry(line: $0.str("line"), day: $0.int("day"), hours: ($0["hours"] as? Double) ?? ($0["hours"] as? NSNumber)?.doubleValue ?? 0)
+        }
+        return (lines, entries)
+    }
+
+    func save(_ week: String?, _ lines: [PendingLine], _ entries: [DraftEntry]) {
+        guard let week else { return }
+        let k = "draft|" + week
+        if lines.isEmpty && entries.isEmpty { defaults.removeObject(forKey: k); return }
+        let o: [String: Any] = [
+            "lines": lines.map { $0.json },
+            "entries": entries.map { ["line": $0.line, "day": $0.day, "hours": $0.hours] },
+        ]
+        defaults.set(jsonString(o), forKey: k)
+    }
+}
+
+/// PSOhub keeps hours only, so the app keeps each entry's start and end time on the phone.
+final class TimeLog {
+    private func key(_ m: String, _ p: String, _ t: String, _ d: Int) -> String { "time|\(m)|\(p)|\(t)|\(d)" }
+    func get(_ m: String, _ p: String, _ t: String, _ d: Int) -> Times? { Times.decode(defaults.string(forKey: key(m, p, t, d))) }
+    func put(_ m: String, _ p: String, _ t: String, _ d: Int, _ v: Times?) {
+        if let v { defaults.set(v.encode(), forKey: key(m, p, t, d)) } else { defaults.removeObject(forKey: key(m, p, t, d)) }
+    }
+    var useTimes: Bool {
+        get { defaults.object(forKey: "time.use") == nil ? true : defaults.bool(forKey: "time.use") }
+        set { defaults.set(newValue, forKey: "time.use") }
+    }
+    var last: Times {
+        get { Times.decode(defaults.string(forKey: "time.last")) ?? Times(start: 9 * 60, end: 17 * 60) }
+        set { defaults.set(newValue.encode(), forKey: "time.last") }
+    }
+}
+
+/**
+ Descriptions for each day's entry, kept on the phone by week, line and day. One marked
+ as changed goes to PSOhub at the next Save, through PSOhub's own Edit description box.
+ */
+final class DescLog {
+    private func key(_ m: String, _ p: String, _ t: String, _ d: Int) -> String { "\(m)|\(p)|\(t)|\(d)" }
+    func get(_ m: String, _ p: String, _ t: String, _ d: Int) -> String? { defaults.string(forKey: "desc.t|" + key(m, p, t, d)) }
+    func isDirty(_ m: String, _ p: String, _ t: String, _ d: Int) -> Bool { defaults.bool(forKey: "desc.d|" + key(m, p, t, d)) }
+    func put(_ m: String, _ p: String, _ t: String, _ d: Int, _ text: String) {
+        let k = key(m, p, t, d)
+        defaults.set(text.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "desc.t|" + k)
+        defaults.set(true, forKey: "desc.d|" + k)
+    }
+    func sent(_ m: String, _ p: String, _ t: String, _ d: Int) { defaults.removeObject(forKey: "desc.d|" + key(m, p, t, d)) }
+    func forget(_ m: String, _ p: String, _ t: String, _ d: Int) {
+        let k = key(m, p, t, d)
+        defaults.removeObject(forKey: "desc.t|" + k)
+        defaults.removeObject(forKey: "desc.d|" + k)
+    }
+    func move(_ m: String, from fp: String, _ ft: String, to tp: String, _ tt: String, _ d: Int) {
+        guard let text = get(m, fp, ft, d) else { return }
+        let dirty = isDirty(m, fp, ft, d)
+        forget(m, fp, ft, d)
+        let k = key(m, tp, tt, d)
+        defaults.set(text, forKey: "desc.t|" + k)
+        if dirty { defaults.set(true, forKey: "desc.d|" + k) }
+    }
+    /// Descriptions changed on the phone for the week, as project, task and day.
+    func dirty(_ m: String) -> [(String, String, Int)] {
+        let prefix = "desc.d|\(m)|"
+        return defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(prefix) }.compactMap { DescLog.split(String($0.dropFirst(prefix.count))) }
+    }
+
+    /// "project|task|day" back to its parts; the project may itself hold a bar.
+    static func split(_ rest: String) -> (String, String, Int)? {
+        guard let bar = rest.lastIndex(of: "|"), let day = Int(rest[rest.index(after: bar)...]) else { return nil }
+        let pt = String(rest[..<bar])
+        guard let bar2 = pt.lastIndex(of: "|") else { return nil }
+        return (String(pt[..<bar2]), String(pt[pt.index(after: bar2)...]), day)
+    }
+}
+
+/// Small settings kept on the phone.
+enum Settings {
+    static var email: String {
+        get { defaults.string(forKey: "set.email") ?? "" }
+        set { defaults.set(newValue, forKey: "set.email") }
+    }
+    static var useClaude: Bool {
+        get { defaults.object(forKey: "set.claude") == nil ? true : defaults.bool(forKey: "set.claude") }
+        set { defaults.set(newValue, forKey: "set.claude") }
+    }
+    static var claudeKey: String? {
+        get { Keychain.get("claude") }
+        set { Keychain.set(newValue, for: "claude") }
+    }
+    static var password: String? {
+        get { Keychain.get("pw") }
+        set { Keychain.set(newValue, for: "pw") }
+    }
+    static var pullOnSignIn: Bool {
+        get { defaults.object(forKey: "set.pull") == nil ? true : defaults.bool(forKey: "set.pull") }
+        set { defaults.set(newValue, forKey: "set.pull") }
+    }
+}
+
+/// Secrets in the iPhone's Keychain, readable only on this device after it is first unlocked.
+enum Keychain {
+    private static let service = "app.psotime.timesheet"
+
+    static func set(_ value: String?, for account: String) {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                   kSecAttrService as String: service,
+                                   kSecAttrAccount as String: account]
+        SecItemDelete(base as CFDictionary)
+        guard let value, !value.isEmpty else { return }
+        var add = base
+        add[kSecValueData as String] = Data(value.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func get(_ account: String) -> String? {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
+                                kSecAttrAccount as String: account,
+                                kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+}

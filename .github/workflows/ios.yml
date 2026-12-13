@@ -1,0 +1,145 @@
+name: iPhone build
+
+on:
+  push:
+    branches: [main, ios-app]
+  workflow_dispatch:
+    inputs:
+      testflight:
+        description: "Also send a build to TestFlight (needs a paid Apple account and its secrets)"
+        type: boolean
+        default: false
+
+jobs:
+  ipa:
+    name: Build the unsigned IPA for iPhone and iPad
+    # Every push and every manual run makes PSOTimesheet-unsigned.ipa.
+    # Sideloadly (or another signer) signs it with the person's own Apple ID when installing.
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Make the Xcode project
+        run: xcodegen generate
+      - name: Build for real devices, without signing
+        run: |
+          set -o pipefail
+          xcodebuild -project PSOTimesheet.xcodeproj -scheme PSOTimesheet \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            build | tee build.log | grep -E "error:|BUILD" || true
+          grep -q "BUILD SUCCEEDED" build.log
+      - name: Pack the IPA
+        run: |
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/PSOTimesheet.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/PSOTimesheet-unsigned.ipa" Payload)
+          ls -l PSOTimesheet-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Info.plist"
+      - name: Keep the IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSOTimesheet-ipa
+          path: PSOTimesheet-unsigned.ipa
+          retention-days: 30
+      - name: Keep the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-build-log
+          path: build.log
+
+  testflight:
+        description: "Also send a build to TestFlight (needs a paid Apple account and its secrets)"
+        type: boolean
+        default: false
+
+jobs:
+  check:
+    name: Check that it builds
+    # Runs when code changes. A TestFlight run builds the app itself, so it skips this to save minutes.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Make the Xcode project
+        run: xcodegen generate
+      - name: Build for the iPhone simulator (no signing)
+        run: |
+          set -o pipefail
+          xcodebuild -project PSOTimesheet.xcodeproj -scheme PSOTimesheet \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug CODE_SIGNING_ALLOWED=NO build | tee build.log | grep -E "error:|warning: |BUILD" || true
+          grep -q "BUILD SUCCEEDED" build.log
+
+  testflight:
+    name: Build, sign and send to TestFlight
+    if: github.event_name == 'workflow_dispatch' && inputs.testflight
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      TEAM_ID: ${{ secrets.TEAM_ID }}
+      APP_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the secrets are set
+        run: |
+          missing=""
+          for v in ASC_KEY_ID ASC_ISSUER_ID TEAM_ID ASC_KEY_P8; do if [ -z "${!v}" ]; then missing="$missing $v"; fi; done
+          if [ -n "$missing" ]; then echo "::error::These repository secrets are missing:$missing"; exit 1; fi
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Make the Xcode project
+        run: xcodegen generate
+      - name: Put the App Store Connect key in place
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/keys/AuthKey_${ASC_KEY_ID}.p8"
+          sed "s/TEAM_ID_HERE/${TEAM_ID}/" ci/ExportOptions.plist > "$RUNNER_TEMP/ExportOptions.plist"
+      - name: Build and sign the app
+        run: |
+          set -o pipefail
+          BUNDLE="${APP_BUNDLE_ID:-app.psotime.timesheet}"
+          xcodebuild -project PSOTimesheet.xcodeproj -scheme PSOTimesheet \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/PSOTimesheet.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey_${ASC_KEY_ID}.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" APP_BUNDLE_ID="$BUNDLE" CODE_SIGN_STYLE=Automatic \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            archive | tee archive.log | grep -E "error:|ARCHIVE" || true
+          grep -q "ARCHIVE SUCCEEDED" archive.log
+      - name: Upload to App Store Connect (TestFlight)
+        run: |
+          set -o pipefail
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/PSOTimesheet.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey_${ASC_KEY_ID}.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            | tee export.log | grep -E "error:|EXPORT|Upload" || true
+          grep -q "EXPORT SUCCEEDED" export.log
+      - name: Keep the build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: "*.log"
+      - name: Remove the key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/keys"
