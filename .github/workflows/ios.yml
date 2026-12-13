@@ -61,13 +61,180 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add dist/PSOTimesheet-unsigned.ipa
           git commit -m "Built IPA for ${GITHUB_SHA::7} [skip ci]" || exit 0
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          for i in 1 2 3; do git pull --rebase -q origin "$GITHUB_REF_NAME" && git push origin "HEAD:${GITHUB_REF_NAME}" && break; sleep 5; done
       - name: Keep the build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ipa-build-log
           path: build.log
+
+  adhoc-ready:
+    name: Check the Ad Hoc signing files are added
+    # Cheap check, so the signed build only runs once the Apple files are in the repository secrets.
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          P12: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PASS: ${{ secrets.IOS_P12_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_PROFILE_BASE64 }}
+          TEAM: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          missing=""
+          [ -n "$P12" ] || missing="$missing IOS_P12_BASE64"
+          [ -n "$P12_PASS" ] || missing="$missing IOS_P12_PASSWORD"
+          [ -n "$PROFILE" ] || missing="$missing IOS_PROFILE_BASE64"
+          [ -n "$TEAM" ] || missing="$missing IOS_TEAM_ID"
+          if [ -n "$missing" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Ad Hoc build skipped. Missing secrets:$missing"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  adhoc:
+    name: Build the Ad Hoc signed IPA (registered iPhones and iPads, 1 year)
+    needs: adhoc-ready
+    if: needs.adhoc-ready.outputs.ready == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      P12: ${{ secrets.IOS_P12_BASE64 }}
+      P12_PASS: ${{ secrets.IOS_P12_PASSWORD }}
+      PROFILE: ${{ secrets.IOS_PROFILE_BASE64 }}
+      TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+      BUNDLE_SECRET: ${{ secrets.IOS_BUNDLE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Make the Xcode project
+        run: xcodegen generate
+      - name: Put the certificate and profile in place
+        run: |
+          set -e
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPASS="$(uuidgen)"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          printf '%s' "$PROFILE" | base64 --decode > "$RUNNER_TEMP/adhoc.mobileprovision"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          curl -fsSL -o "$RUNNER_TEMP/wwdr.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+          security import "$RUNNER_TEMP/wwdr.cer" -k "$KC" -T /usr/bin/codesign || true
+          security import "$RUNNER_TEMP/dist.p12" -k "$KC" -P "$P12_PASS" -A -t cert -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KC"
+          security cms -D -i "$RUNNER_TEMP/adhoc.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" "$RUNNER_TEMP/profile.plist")
+          NAME=$(/usr/libexec/PlistBuddy -c "Print Name" "$RUNNER_TEMP/profile.plist")
+          APPID=$(/usr/libexec/PlistBuddy -c "Print Entitlements:application-identifier" "$RUNNER_TEMP/profile.plist")
+          EXPIRES=$(/usr/libexec/PlistBuddy -c "Print ExpirationDate" "$RUNNER_TEMP/profile.plist")
+          NDEV=$(/usr/libexec/PlistBuddy -c "Print ProvisionedDevices" "$RUNNER_TEMP/profile.plist" | grep -c '^ ' || true)
+          BUNDLE="${BUNDLE_SECRET:-${APPID#*.}}"
+          echo "Profile: $NAME ($UUID), app $APPID, $NDEV devices, expires $EXPIRES"
+          if [ "$BUNDLE" = "*" ]; then echo "::error::The profile is for a wildcard App ID. Make it for an explicit App ID, or add the IOS_BUNDLE_ID secret."; exit 1; fi
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/adhoc.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          echo "APP_BUNDLE=$BUNDLE" >> "$GITHUB_ENV"
+          echo "PROFILE_DEVICES=$NDEV" >> "$GITHUB_ENV"
+          echo "PROFILE_EXPIRES=$EXPIRES" >> "$GITHUB_ENV"
+      - name: Build and sign the app
+        run: |
+          set -o pipefail
+          xcodebuild -project PSOTimesheet.xcodeproj -scheme PSOTimesheet \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/PSOTimesheet.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" APP_BUNDLE_ID="$APP_BUNDLE" \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            archive | tee adhoc-archive.log | grep -E "error:|ARCHIVE" || true
+          grep -q "ARCHIVE SUCCEEDED" adhoc-archive.log
+      - name: Export the Ad Hoc IPA
+        run: |
+          set -o pipefail
+          cat > "$RUNNER_TEMP/AdHoc.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>release-testing</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key><dict><key>${APP_BUNDLE}</key><string>${PROFILE_UUID}</string></dict>
+            <key>thinning</key><string>&lt;none&gt;</string>
+            <key>compileBitcode</key><false/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/PSOTimesheet.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/AdHoc.plist" -exportPath "$RUNNER_TEMP/adhoc" \
+            | tee adhoc-export.log | grep -E "error:|EXPORT" || true
+          grep -q "EXPORT SUCCEEDED" adhoc-export.log
+          cp "$RUNNER_TEMP/adhoc/PSOTimesheet.ipa" PSOTimesheet-adhoc.ipa
+          mkdir -p "$RUNNER_TEMP/chk" && (cd "$RUNNER_TEMP/chk" && unzip -q "$GITHUB_WORKSPACE/PSOTimesheet-adhoc.ipa")
+          codesign -d --entitlements - "$RUNNER_TEMP/chk/Payload/PSOTimesheet.app" 2>/dev/null | grep -A1 get-task-allow || true
+          ls -l PSOTimesheet-adhoc.ipa
+      - name: Write the web install page
+        run: |
+          VER=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$RUNNER_TEMP/chk/Payload/PSOTimesheet.app/Info.plist")
+          RAW="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/dist"
+          mkdir -p dist
+          cp PSOTimesheet-adhoc.ipa dist/PSOTimesheet-adhoc.ipa
+          cat > dist/manifest.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>items</key><array><dict>
+            <key>assets</key><array><dict>
+              <key>kind</key><string>software-package</string>
+              <key>url</key><string>${RAW}/PSOTimesheet-adhoc.ipa</string>
+            </dict></array>
+            <key>metadata</key><dict>
+              <key>bundle-identifier</key><string>${APP_BUNDLE}</string>
+              <key>bundle-version</key><string>${VER}</string>
+              <key>kind</key><string>software</string>
+              <key>title</key><string>PSO Timesheet</string>
+            </dict>
+          </dict></array></dict></plist>
+          PLIST
+          printf 'PSO Timesheet %s, build %s, Ad Hoc for %s registered devices, profile expires %s\n' "$VER" "$GITHUB_RUN_NUMBER" "$PROFILE_DEVICES" "$PROFILE_EXPIRES" > dist/ADHOC-BUILD.txt
+          printf 'Web install link (open on the iPhone or iPad in Safari):\nitms-services://?action=download-manifest&url=%s/manifest.plist\n' "$RAW" >> dist/ADHOC-BUILD.txt
+          cat dist/ADHOC-BUILD.txt
+      - name: Keep the Ad Hoc IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSOTimesheet-adhoc
+          path: |
+            PSOTimesheet-adhoc.ipa
+            dist/manifest.plist
+          retention-days: 90
+      - name: Save it in the dist folder of this branch
+        if: github.event_name == 'push'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dist/PSOTimesheet-adhoc.ipa dist/manifest.plist dist/ADHOC-BUILD.txt
+          git commit -m "Ad Hoc IPA for ${GITHUB_SHA::7} [skip ci]" || exit 0
+          for i in 1 2 3; do git pull --rebase -q origin "$GITHUB_REF_NAME" && git push origin "HEAD:${GITHUB_REF_NAME}" && break; sleep 5; done
+      - name: Keep the build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adhoc-logs
+          path: "adhoc-*.log"
+      - name: Remove the signing files
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/adhoc.mobileprovision" "$RUNNER_TEMP/profile.plist"
+          rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles"
 
   testflight:
     name: Build, sign and send to TestFlight
