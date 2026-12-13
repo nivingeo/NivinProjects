@@ -1071,9 +1071,9 @@ final class AppModel: ObservableObject {
                          actions: [
             .init(label: "Add line") { [weak self] in
                 guard let self else { return }
-                let internal = pick.kind == "internal"
+                let isInternal = pick.kind == "internal"
                 let p = direct.map { PendingLine.create($0) } ??
-                    PendingLine.create(internal ? "Internal" : "Project", tab: internal ? "Internal" : "Project",
+                    PendingLine.create(isInternal ? "Internal" : "Project", tab: isInternal ? "Internal" : "Project",
                                        customer: pick.customer, project: pick.project, lineId: pick.line)
                 self.addPendingLine(p, 0, [], nil, quiet: true)
                 guard let ns = self.state else { return }

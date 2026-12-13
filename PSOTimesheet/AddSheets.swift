@@ -93,8 +93,8 @@ struct AddTimeSheet: View {
 }
 
 func pending(_ item: CatalogItem, _ line: String) -> PendingLine {
-    let internal = item.tab == "Internal"
-    return PendingLine.create(internal ? "Internal" : "Project", tab: internal ? "Internal" : "Project",
+    let isInternal = item.tab == "Internal"
+    return PendingLine.create(isInternal ? "Internal" : "Project", tab: isInternal ? "Internal" : "Project",
                               customer: item.customer, project: item.project, lineId: line)
 }
 
