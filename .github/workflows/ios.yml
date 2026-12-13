@@ -56,32 +56,6 @@ jobs:
           path: build.log
 
   testflight:
-        description: "Also send a build to TestFlight (needs a paid Apple account and its secrets)"
-        type: boolean
-        default: false
-
-jobs:
-  check:
-    name: Check that it builds
-    # Runs when code changes. A TestFlight run builds the app itself, so it skips this to save minutes.
-    if: github.event_name == 'push'
-    runs-on: macos-15
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Make the Xcode project
-        run: xcodegen generate
-      - name: Build for the iPhone simulator (no signing)
-        run: |
-          set -o pipefail
-          xcodebuild -project PSOTimesheet.xcodeproj -scheme PSOTimesheet \
-            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -configuration Debug CODE_SIGNING_ALLOWED=NO build | tee build.log | grep -E "error:|warning: |BUILD" || true
-          grep -q "BUILD SUCCEEDED" build.log
-
-  testflight:
     name: Build, sign and send to TestFlight
     if: github.event_name == 'workflow_dispatch' && inputs.testflight
     runs-on: macos-15
