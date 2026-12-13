@@ -70,6 +70,7 @@ You don't need to redo Part 1, Part 2 or step 8.
 | The app opens and closes straight away after a week | The 7 days are over. Repeat Part 3, steps 3 to 7. |
 | An error about the maximum number of apps or App IDs | A free Apple ID allows 3 sideloaded apps at a time and 10 new app IDs per week. Remove other sideloaded apps, or wait a few days. |
 | Apple ID sign-in fails | Check the email and password. If you use a code from your phone, enter the newest one. |
+| Any other error in Sideloadly, or the app closes as soon as it opens | Copy the message (or take a photo) and send it to Claude. |
 
 ## Meetings and reminders on the iPad
 
@@ -82,14 +83,6 @@ You don't need to redo Part 1, Part 2 or step 8.
 
 ---
 
-## Only if Claude can't reach GitHub: make the IPA yourself
+## Where the file comes from
 
-Claude normally builds the IPA for you. If that isn't possible, GitHub's free cloud Macs can build it from your browser:
-
-1. Sign up free at github.com, then click **+** (top right) > **New repository**, name it `psohub-ios`, choose **Private**, tick **Add a README file**, click **Create repository**.
-2. Unzip **PSOTimesheet-iOS-source.zip** on the PC. Open the `psohub-ios` folder inside it.
-3. In the repository, click **Add file > Upload files**, drag in everything from that folder **except** the `.github` folder, and click **Commit changes**.
-4. Click **Add file > Create new file**. As the name, type `.github/workflows/ios.yml`. Open `.github\workflows\ios.yml` from the unzipped folder in Notepad, copy all of it, paste it into the big box, and click **Commit changes**.
-5. Click the **Actions** tab. The build starts by itself (about 10 to 15 minutes). A green tick means it worked.
-6. Click the finished run, scroll to **Artifacts**, and download **PSOTimesheet-ipa**. Unzip it to get **PSOTimesheet-unsigned.ipa**, then follow Part 3.
-7. If the run shows a red cross, click it, open the failed step, copy the red error lines and send them to Claude.
+Claude keeps the app's code on the **ios-app** branch of your GitHub repository NivinProjects. Every change Claude pushes there is built by GitHub's free cloud Macs, and the newest file is saved in that branch's **dist** folder as **PSOTimesheet-unsigned.ipa**. Claude also sends you the file here, so you don't need to go to GitHub yourself.
