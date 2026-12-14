@@ -149,9 +149,19 @@
     return withInput;
   }
   /* The day's description button, which PSOhub shows when the pointer is over the cell. */
+  /* On a day with hours PSOhub shows the button as a small icon with no name, right after the hours box;
+     on an empty day it is named "Description empty" and shows on hover. */
   function descButton(cell) {
     var bs = Array.prototype.slice.call(cell.querySelectorAll('button,[role=button]'));
-    return bs.filter(function (b) { return /^\s*(Edit )?Description/i.test(b.getAttribute('aria-label') || b.getAttribute('title') || textOf(b)); })[0] || null;
+    var named = bs.filter(function (b) { return /^\s*(Edit )?Description/i.test(b.getAttribute('aria-label') || b.getAttribute('title') || textOf(b)); })[0];
+    if (named) return named;
+    var input = cell.querySelector('input');
+    var plain = bs.filter(function (b) { return !T(textOf(b)) && !/delete|remove|trash/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.className || '')); });
+    if (input) {
+      var after = plain.filter(function (b) { return input.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING; });
+      if (after.length) return after[0];
+    }
+    return plain[0] || null;
   }
   /* The description PSOhub has for a day, as far as its button tells: '' when empty. */
   function descOf(cell) {
@@ -1122,6 +1132,11 @@
       clickEl(b);
       var dlg = await waitUntil(descDialog, 6000);
       if (!dlg) throw new Error('PSOhub\'s description box didn\'t open');
+      var code = T(textOf(cellsOf(r)[0] || r)).split(' ')[0];
+      if (/^\d/.test(code) && textOf(dlg).indexOf(code) < 0) {
+        var c0 = within(dlg, 'button', /^Cancel$/)[0]; if (c0) clickEl(c0);
+        throw new Error('PSOhub opened the description of another line');
+      }
       var areas = Array.prototype.slice.call(dlg.querySelectorAll('textarea'));
       var ta = areas.filter(function (t) { return /description/i.test((t.getAttribute('aria-label') || '') + ' ' + (t.id || '') + ' ' + (t.name || '')); })[0] || areas[0];
       function close() { var c = within(dlg, 'button', /^Cancel$/)[0]; if (c) clickEl(c); }

@@ -805,7 +805,7 @@ final class AppModel: ObservableObject {
         confirm("Undo all?", "This drops the \(n) \(plural(n, "change", "changes")) kept on this phone for this week. PSOhub isn't touched.",
                 "Undo all", destructive: true) { [weak self] in
             guard let self, let s = self.state else { return }
-            if let mon = s.weekMonday { for (p, t, d) in self.descLog.dirty(mon) { self.descLog.forget(mon, p, t, d) } }
+            if let mon = s.weekMonday { for (p, t, d) in self.descLog.dirty(mon) { self.descLog.revert(mon, p, t, d) } }
             if let mon = s.weekMonday {
                 for e in self.meetLog.all(mon) {
                     guard let k = e.target, let l = self.lineForTarget(s, k) else { continue }

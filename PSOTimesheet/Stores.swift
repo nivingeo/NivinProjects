@@ -314,14 +314,28 @@ final class DescLog {
     func isDirty(_ m: String, _ p: String, _ t: String, _ d: Int) -> Bool { defaults.bool(forKey: "desc.d|" + key(m, p, t, d)) }
     func put(_ m: String, _ p: String, _ t: String, _ d: Int, _ text: String) {
         let k = key(m, p, t, d)
+        // Keep the text from before the first unsaved change, so Undo all can bring it back.
+        if !defaults.bool(forKey: "desc.d|" + k), let old = defaults.string(forKey: "desc.t|" + k) { defaults.set(old, forKey: "desc.o|" + k) }
         defaults.set(text.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "desc.t|" + k)
         defaults.set(true, forKey: "desc.d|" + k)
     }
-    func sent(_ m: String, _ p: String, _ t: String, _ d: Int) { defaults.removeObject(forKey: "desc.d|" + key(m, p, t, d)) }
+    /// Drops the unsaved change and brings back the text kept before it, if any.
+    func revert(_ m: String, _ p: String, _ t: String, _ d: Int) {
+        let k = key(m, p, t, d)
+        if let old = defaults.string(forKey: "desc.o|" + k) { defaults.set(old, forKey: "desc.t|" + k) } else { defaults.removeObject(forKey: "desc.t|" + k) }
+        defaults.removeObject(forKey: "desc.d|" + k)
+        defaults.removeObject(forKey: "desc.o|" + k)
+    }
+    func sent(_ m: String, _ p: String, _ t: String, _ d: Int) {
+        let k = key(m, p, t, d)
+        defaults.removeObject(forKey: "desc.d|" + k)
+        defaults.removeObject(forKey: "desc.o|" + k)
+    }
     func forget(_ m: String, _ p: String, _ t: String, _ d: Int) {
         let k = key(m, p, t, d)
         defaults.removeObject(forKey: "desc.t|" + k)
         defaults.removeObject(forKey: "desc.d|" + k)
+        defaults.removeObject(forKey: "desc.o|" + k)
     }
     func move(_ m: String, from fp: String, _ ft: String, to tp: String, _ tt: String, _ d: Int) {
         guard let text = get(m, fp, ft, d) else { return }
