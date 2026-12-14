@@ -15,6 +15,11 @@ struct HoursSheet: View {
     @State private var desc = ""
     @State private var problem: String?
     @State private var ready = false
+    @State private var opened = ""
+
+    /// Everything on the sheet, to tell whether anything changed since it opened.
+    var snapshot: String { "\(days.sorted())|\(useTimes)|\(times)|\(hours)|\(desc)" }
+    var changed: Bool { !opened.isEmpty && snapshot != opened }
 
     var body: some View {
         NavigationStack {
@@ -92,8 +97,8 @@ struct HoursSheet: View {
             }
             .navigationTitle("Hours")
             .navigationBarTitleDisplayMode(.inline)
+            .guardedBack(changed: changed, save: done) { dismiss() }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Done", action: done).bold() }
                 ToolbarItem(placement: .bottomBar) {
                     Button("Clear hours", role: .destructive) { finish(0, nil) }
@@ -149,6 +154,7 @@ struct HoursSheet: View {
         if req.withDesc, let s = model.state, let d = days.min() {
             desc = req.line.row == Int.min ? "" : model.descOf(s, req.line, d, project: req.descProject)
         }
+        DispatchQueue.main.async { opened = snapshot }
     }
 
     func done() {
@@ -219,7 +225,7 @@ struct SearchPickView: View {
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { BackButton { dismiss() } } }
         }
     }
 
@@ -251,17 +257,66 @@ struct TypeEntrySheet: View {
             }
             .navigationTitle("Type an entry")
             .navigationBarTitleDisplayMode(.inline)
+            .guardedBack(changed: !text.trimmingCharacters(in: .whitespaces).isEmpty, save: add) { dismiss() }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
-                        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        dismiss()
-                        DispatchQueue.main.async { model.handleSpoken([t]) }
-                    }
-                    .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Add", action: add)
+                        .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         }
+    }
+
+    func add() {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        dismiss()
+        DispatchQueue.main.async { model.handleSpoken([t]) }
+    }
+}
+
+/// The ‹ Back button at the top left of a sheet.
+struct BackButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left").font(.body.weight(.semibold))
+                Text("Back")
+            }
+        }
+        .accessibilityLabel("Back")
+    }
+}
+
+/// A sheet you type in: ‹ Back asks whether to save when something changed,
+/// and a swipe down can't close it and lose the changes.
+struct GuardedBack: ViewModifier {
+    let changed: Bool
+    let save: () -> Void
+    let close: () -> Void
+    @State private var asking = false
+
+    func body(content: Content) -> some View {
+        content
+            .interactiveDismissDisabled(changed)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    BackButton { if changed { asking = true } else { close() } }
+                }
+            }
+            .confirmationDialog("Save changes?", isPresented: $asking, titleVisibility: .visible) {
+                Button("Save") { save() }
+                Button("Discard", role: .destructive) { close() }
+                Button("Keep editing", role: .cancel) {}
+            } message: {
+                Text("You changed this entry. Do you want to keep the changes?")
+            }
+    }
+}
+
+extension View {
+    func guardedBack(changed: Bool, save: @escaping () -> Void, close: @escaping () -> Void) -> some View {
+        modifier(GuardedBack(changed: changed, save: save, close: close))
     }
 }

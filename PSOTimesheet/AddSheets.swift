@@ -54,7 +54,7 @@ struct AddTimeSheet: View {
             .navigationTitle("Add time")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { BackButton { dismiss() } }
                 ToolbarItem(placement: .bottomBar) {
                     HStack {
                         Button("Copy last week") {
@@ -158,6 +158,12 @@ struct AddLineSheet: View {
     @State private var picking: Field?
     @State private var hoursReq: HoursRequest?
     @State private var ready = false
+    @State private var opened = ""
+    @State private var problem: String?
+
+    var snapshot: String { "\(kind)|\(customer)|\(project)|\(lineId)|\(desc)|\(hours)|\(days.sorted())|\(String(describing: times))" }
+    var changed: Bool { !opened.isEmpty && snapshot != opened }
+    var canAdd: Bool { direct || (!project.isEmpty && !lineId.isEmpty) }
 
     enum Field: String, Identifiable { case customer = "Customer", project = "Project", line = "Line ID"; var id: String { rawValue } }
 
@@ -213,16 +219,14 @@ struct AddLineSheet: View {
                         }
                     }
                 }
+                if let problem {
+                    Section { Text(problem).foregroundStyle(.red) }
+                }
                 Section {
-                    Button {
-                        let p = current
-                        let h = hours, d = days, t = times, text = desc
-                        dismiss()
-                        DispatchQueue.main.async { model.addPendingLine(p, h, d, t, desc: text) }
-                    } label: {
+                    Button(action: add) {
                         Text(hours > 0 ? "Add with \(shortHours(hours)) h" : "Add to this week").font(.headline).frame(maxWidth: .infinity)
                     }
-                    .disabled(!direct && (project.isEmpty || lineId.isEmpty))
+                    .disabled(!canAdd)
                     Button("Use PSOhub's own form instead") {
                         model.pressThenWeb("add", "Fill in PSOhub's Add new line form, then tap Back to app.")
                     }
@@ -232,7 +236,7 @@ struct AddLineSheet: View {
             }
             .navigationTitle("Add a line")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .guardedBack(changed: changed, save: add) { dismiss() }
             .sheet(item: $picking) { f in picker(f) }
             .sheet(item: $hoursReq) { r in HoursSheet(req: r).chrome(alerts: false).environmentObject(model) }
         }
@@ -240,7 +244,16 @@ struct AddLineSheet: View {
             guard !ready else { return }
             ready = true
             setKind(startKind)
+            DispatchQueue.main.async { opened = snapshot }
         }
+    }
+
+    func add() {
+        guard canAdd else { problem = "Choose the project and line ID first."; return }
+        let p = current
+        let h = hours, d = days, t = times, text = desc
+        dismiss()
+        DispatchQueue.main.async { model.addPendingLine(p, h, d, t, desc: text) }
     }
 
     var current: PendingLine {
