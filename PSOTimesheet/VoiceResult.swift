@@ -11,6 +11,8 @@ struct VoiceDraft: Identifiable {
     var end: Double?
     var hours: Double?
     var desc = ""
+    /// A line from the PSOhub list that isn't on the week yet: it's added when the entry is recorded.
+    var add: AiParser.Candidate?
 }
 
 /// "Check your entry": what was heard, matched to a date, line, times and hours.
@@ -42,7 +44,7 @@ struct VoiceResultSheet: View {
                 Section {
                     dateRow
                     Button { picking = true } label: {
-                        row("Line", d.task.map { "\($0)\n\(d.group ?? "")" }, ask: "Choose a line")
+                        row("Line", d.task.map { "\($0)\n\(d.group ?? "")" + (model.isNewLine(d) ? "\nNew on this week" : "") }, ask: "Choose a line")
                     }
                     Toggle("Start and end times", isOn: $timesOn)
                         .tint(Theme.teal)
@@ -93,11 +95,13 @@ struct VoiceResultSheet: View {
                 DispatchQueue.main.async { model.recordVoice(out, toPso: true) }
             }) { dismiss() }
             .sheet(isPresented: $picking) {
-                let lines = model.state?.lines ?? []
+                // The sentence's best matches first, then the week's lines, then the whole PSOhub list.
+                let choices = model.lineChoices(d)
                 SearchPickView(title: "Which line?",
-                               items: lines.map { ($0.task, String((model.state?.projectOf($0) ?? "").prefix(50))) }) { i in
-                    d.task = lines[i].task
-                    d.group = model.state?.projectOf(lines[i])
+                               items: choices.map { ($0.1, String($0.2.prefix(80))) },
+                               loadLabel: choices.isEmpty ? "Pull from PSOhub" : nil,
+                               load: choices.isEmpty ? { await model.syncAll() } : nil) { i in
+                    d = model.choose(d, choices[i].0)
                 }
             }
         }

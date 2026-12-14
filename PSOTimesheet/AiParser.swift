@@ -76,7 +76,7 @@ enum AiParser {
         return """
         You read one sentence that a consultant spoke into a timesheet app and fill in the fields.
         Today is \(day) (\(DateUtil.dayString(today))). Weeks start on Monday.
-        - date: the day the hours are for, as YYYY-MM-DD. A weekday name with no date means that day in the current week, or the most recent one if it has passed and "last" was said. "Today" and "yesterday" are relative to today. If no day is said, use today.
+        - date: the day the hours are for, as YYYY-MM-DD. A weekday name with no date means that day in the current week, or the most recent one if it has passed and "last" was said. "Today" and "yesterday" are relative to today. If no day is said, null: never guess a day.
         - start and end: 24-hour HH:MM if the person gave times, else null.
         - hours: the number of hours worked. If start and end are given, it is end minus start. Null if neither hours nor times were said.
         - candidate: the id of the one line in the list that best matches the customer, project, task or line ID that was said, allowing for speech-to-text spelling mistakes. Prefer a line already on this week (ids starting with W) when it matches equally well. Null if nothing in the list fits.

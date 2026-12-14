@@ -133,7 +133,8 @@ enum VoiceParser {
                 var score = 0.0, parts = 0
                 if !pw.isEmpty { score += cover(pw, merge(gw, scale(tw, 0.5))); parts += 1 }
                 if !tw0.isEmpty { score += cover(tw0, merge(tw, scale(gw, 0.5))); parts += 1 }
-                if !fw.isEmpty { score += cover(fw, merge(tw, gw)); parts += 1 }
+                // A word that names the line itself counts more than one that only names its project.
+                if !fw.isEmpty { score += cover(fw, merge(tw, scale(gw, 0.6))); parts += 1 }
                 scored.append((l, parts == 0 ? 0 : score / Double(parts)))
             }
         }

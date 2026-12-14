@@ -987,9 +987,10 @@ final class AppModel: ObservableObject {
         let pick = r.candidate.flatMap { id in cands.first { $0.id == id } }
             ?? (["absence", "holiday", "public_holiday"].contains(r.kind) ? cands.first(where: { $0.kind == r.kind }) : nil)
         let phone = VoiceParser.parse(text)
-        let entry = VoiceParser.Entry(date: r.date ?? phone.date, project: pick?.project ?? phone.project, task: pick?.line ?? phone.task,
-                                      freeText: pick == nil ? phone.freeText : "", start: r.start ?? phone.start, end: r.end ?? phone.end,
-                                      hours: r.hours ?? phone.hours, heard: text)
+        // A date or time said plainly is read on the phone, so Claude can't move it.
+        let entry = VoiceParser.Entry(date: phone.date ?? r.date, project: pick?.project ?? phone.project, task: pick?.line ?? phone.task,
+                                      freeText: pick == nil ? phone.freeText : "", start: phone.start ?? r.start, end: phone.end ?? r.end,
+                                      hours: phone.hours ?? r.hours, heard: text)
         proceedEntry(entry, text, pick)
     }
 
@@ -1031,31 +1032,105 @@ final class AppModel: ObservableObject {
             say("That day isn't shown", "PSOhub shows \(s.dayLabels.first ?? "") to \(s.dayLabels.last ?? "") here. For weekend hours, switch to Full Week in Open PSOhub.")
             return
         }
-        var line: Line?
         if let pick {
-            line = AiParser.lineFor(pick, s)
-            if line == nil && offerAddLine(d, pick, s) { return }
+            if let l = AiParser.lineFor(pick, s) { sheet = .voice(withLine(d, l, s)); return }
+            if !pick.onWeek && (Self.aiDirectKinds.contains(pick.kind) || (!pick.project.isEmpty && !pick.line.isEmpty)) {
+                sheet = .voice(withAdd(d, pick)); return
+            }
         }
-        if line == nil {
-            let matches = VoiceParser.match(entry, s.groups)
-            if let best = matches.first, best.1 >= 0.5, matches.count == 1 || matches[1].1 <= best.1 - 0.15 { line = best.0 }
+        let ranked = rankChoices(entry, s)
+        if let best = ranked.first, best.1 >= 0.5, ranked.count == 1 || ranked[1].1 <= best.1 - 0.15 {
+            sheet = .voice(withChoice(d, best.0, s))
+        } else {
+            sheet = .voice(d)
         }
-        var out = d
-        out.task = line?.task
-        out.group = line.map { s.projectOf($0) }
-        sheet = .voice(out)
+    }
+
+    static let aiDirectKinds: Set<String> = ["absence", "holiday", "public_holiday"]
+
+    /// A line on the week, or one from the PSOhub list that would be added.
+    enum VoiceChoice { case week(Line), list(AiParser.Candidate) }
+
+    func addTask(_ c: AiParser.Candidate) -> String { Self.aiDirectKinds.contains(c.kind) ? c.label : c.line }
+    func addGroup(_ c: AiParser.Candidate) -> String {
+        Self.aiDirectKinds.contains(c.kind) ? c.label : [c.customer, c.project].filter { !$0.isEmpty }.joined(separator: " - ")
+    }
+    func withLine(_ d: VoiceDraft, _ l: Line, _ s: PageState) -> VoiceDraft {
+        var o = d; o.task = l.task; o.group = s.projectOf(l); o.add = nil; return o
+    }
+    func withAdd(_ d: VoiceDraft, _ c: AiParser.Candidate) -> VoiceDraft {
+        var o = d; o.task = addTask(c); o.group = addGroup(c); o.add = c; return o
+    }
+    func withChoice(_ d: VoiceDraft, _ c: VoiceChoice, _ s: PageState) -> VoiceDraft {
+        switch c { case .week(let l): return withLine(d, l, s); case .list(let a): return withAdd(d, a) }
+    }
+
+    /// Lines from the PSOhub list that aren't on the shown week.
+    func listChoices(_ s: PageState) -> [AiParser.Candidate] {
+        AiParser.candidates(nil, catalog.items).filter { AiParser.lineFor($0, s) == nil }
+    }
+
+    /// Every line the sentence could mean, best first: the week's lines and the whole PSOhub list,
+    /// so a new week with no lines yet still finds the right one.
+    func rankChoices(_ entry: VoiceParser.Entry, _ s: PageState) -> [(VoiceChoice, Double)] {
+        let extra = listChoices(s)
+        let groups = s.groups + extra.enumerated().map { i, c in
+            LineGroup(title: addGroup(c), lines: [Line(row: -100_000 - i, task: addTask(c), role: "", total: "", days: [])])
+        }
+        return VoiceParser.match(entry, groups).map { l, score in
+            (l.row <= -100_000 ? VoiceChoice.list(extra[-100_000 - l.row]) : VoiceChoice.week(l), score)
+        }
+    }
+
+    /// The choices for the line picker: the sentence's best matches first, then the week, then the PSOhub list.
+    func lineChoices(_ d: VoiceDraft) -> [(VoiceChoice, String, String)] {
+        guard let s = state else { return [] }
+        var seen = Set<String>()
+        let all = rankChoices(VoiceParser.parse(d.heard), s).map { $0.0 } + s.lines.map { VoiceChoice.week($0) } + listChoices(s).map { VoiceChoice.list($0) }
+        return all.compactMap { c in
+            switch c {
+            case .week(let l):
+                guard seen.insert("W\(l.row)").inserted else { return nil }
+                return (c, l.task, s.projectOf(l) + " · on this week")
+            case .list(let a):
+                guard seen.insert("C\(a.kind)|\(a.customer)|\(a.project)|\(a.line)").inserted else { return nil }
+                return (c, addTask(a), addGroup(a) + " · added to the week when you record")
+            }
+        }
+    }
+
+    /// The chosen line comes from the PSOhub list and is added when the entry is recorded.
+    func isNewLine(_ d: VoiceDraft) -> Bool {
+        guard d.add != nil, let s = state else { return false }
+        return voiceLine(d, s) == nil
+    }
+
+    func choose(_ d: VoiceDraft, _ c: VoiceChoice) -> VoiceDraft {
+        guard let s = state else { return d }
+        return withChoice(d, c, s)
     }
 
     /// What tapping Record in PSOhub would do, or why it can't yet.
     func voiceNote(_ d: VoiceDraft) -> (ready: Bool, text: String) {
         var missing: [String] = []
         if d.date == nil { missing.append("the date") }
-        if d.task == nil { missing.append("the line") }
+        if d.task == nil && d.add == nil { missing.append("the line") }
         if (d.hours ?? 0) <= 0 { missing.append("the hours") }
         if !missing.isEmpty { return (false, "Choose \(missing.joined(separator: " and ")) to record it. Nothing was guessed.") }
         guard let s = state, let monday = s.mondayDate, let date = d.date, let hours = d.hours else { return (false, "") }
         guard DateUtil.daysBetween(monday, DateUtil.mondayOf(date)) == 0 else {
             return (true, "Record in PSOhub opens the week of \(DateUtil.format(date, "d MMM")) and puts \(shortHours(hours)) h on \(DateUtil.format(date, "EEE d")). Nothing is submitted for approval.")
+        }
+        if let a = d.add, voiceLine(d, s) == nil {
+            let dayName = voiceDay(d, s).map { s.dayLabels[$0] } ?? DateUtil.format(date, "EEE d")
+            var t = "Record in PSOhub adds \(addTask(a)) to this week in PSOhub and puts \(shortHours(hours)) h on \(dayName)."
+            if let day = voiceDay(d, s) {
+                let others = edits.keys.filter { $0.day == day }.count +
+                    dirtyDescs(s, days: [day]).filter { edits[CellKey(row: $0.0.row, day: $0.1)] == nil }.count
+                if others > 0 { t += " It also saves the \(others) other \(plural(others, "change", "changes")) waiting on that day." }
+            }
+            if d.start != nil { t += " Start and end times stay on this phone." }
+            return (true, t + " Nothing is submitted for approval.")
         }
         guard let line = voiceLine(d, s), let day = voiceDay(d, s) else { return (false, "Choose the line again for this week.") }
         if day < line.days.count && line.days[day].locked { return (false, "PSOhub has locked \(s.dayLabels[day]) on this line (approved or invoiced).") }
@@ -1079,20 +1154,30 @@ final class AppModel: ObservableObject {
                 shown = await goToWeek(DateUtil.mondayOf(date))
             }
             guard let s = shown else { return }
-            guard let line = voiceLine(d, s), let day = voiceDay(d, s) else {
-                say("That line isn't on this week", "\(d.task ?? "The line") isn't on the week of \(s.weekLabel). Add it from the ⋯ menu, or speak the entry again.")
+            guard let day = voiceDay(d, s) else { return }
+            if let line = voiceLine(d, s) {
+                if day < line.days.count && line.days[day].locked {
+                    say("That day is locked", "PSOhub has locked \(s.dayLabels[day]) on \(line.task) (approved or invoiced).")
+                    return
+                }
+                edits[CellKey(row: line.row, day: day)] = hours
+                if let m = s.weekMonday { timeLog.put(m, s.projectOf(line), line.task, day, Times.fromHours(d.start, d.end)) }
+                let text = d.desc.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { putDesc(s, s.projectOf(line), line, [day], text) }
+                selectedDay = day
+                render(state ?? s)
+            } else if let a = d.add {
+                let isInternal = a.kind == "internal"
+                let p = Self.aiDirectKinds.contains(a.kind) ? PendingLine.create(a.label) :
+                    PendingLine.create(isInternal ? "Internal" : "Project", tab: isInternal ? "Internal" : "Project",
+                                       customer: a.customer, project: a.project, lineId: a.line)
+                selectedDay = day
+                addPendingLine(p, hours, [day], Times.fromHours(d.start, d.end), quiet: true,
+                               desc: d.desc.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else {
+                say("That line isn't on this week", "\(d.task ?? "The line") isn't on the week of \(s.weekLabel). Choose the line again.")
                 return
             }
-            if day < line.days.count && line.days[day].locked {
-                say("That day is locked", "PSOhub has locked \(s.dayLabels[day]) on \(line.task) (approved or invoiced).")
-                return
-            }
-            edits[CellKey(row: line.row, day: day)] = hours
-            if let m = s.weekMonday { timeLog.put(m, s.projectOf(line), line.task, day, Times.fromHours(d.start, d.end)) }
-            let text = d.desc.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { putDesc(s, s.projectOf(line), line, [day], text) }
-            selectedDay = day
-            render(state ?? s)
             guard toPso else { toast("Added on this phone. Tap Save to send it to PSOhub."); return }
             guard let cur = state else { return }
             if overfullDays(cur).contains(day) {
@@ -1104,34 +1189,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Claude picked a line that isn't on the week: offer to add it first. False falls back to matching.
-    func offerAddLine(_ d: VoiceDraft, _ pick: AiParser.Candidate, _ s: PageState) -> Bool {
-        let direct: String? = ["absence": "Absence", "holiday": "Holiday", "public_holiday": "Public Holiday"][pick.kind]
-        if direct == nil && (pick.onWeek || pick.project.isEmpty || pick.line.isEmpty) { return false }
-        let hours = d.hours.map { "\(shortHours($0)) h" } ?? "the hours"
-        let dayName = voiceDay(d, s).map { s.dayLabels[$0] } ?? "that day"
-        alert = AppAlert(title: "Add this line first?",
-                         message: "\(pick.label)\n\nThis line isn't on the week of \(s.weekLabel) yet. The app adds it on this phone for \(hours) on \(dayName), then you can record it.",
-                         actions: [
-            .init(label: "Add line") { [weak self] in
-                guard let self else { return }
-                let isInternal = pick.kind == "internal"
-                let p = direct.map { PendingLine.create($0) } ??
-                    PendingLine.create(isInternal ? "Internal" : "Project", tab: isInternal ? "Internal" : "Project",
-                                       customer: pick.customer, project: pick.project, lineId: pick.line)
-                self.addPendingLine(p, 0, [], nil, quiet: true)
-                let ns = self.state ?? s
-                let l = AiParser.lineFor(pick, ns) ?? ns.lines.first(where: { $0.row == self.rowOf(p) })
-                var out = d
-                out.task = l?.task
-                out.group = l.map { ns.projectOf($0) }
-                self.sheet = .voice(out)
-            },
-            .init(label: "Pick a line") { [weak self] in self?.sheet = .voice(d) },
-            .init(label: "Cancel", role: .cancel, run: {}),
-        ])
-        return true
-    }
 
     // MARK: - Meetings
 
