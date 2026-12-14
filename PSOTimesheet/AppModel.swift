@@ -74,6 +74,7 @@ final class AppModel: ObservableObject {
     let catalog = Catalog()
     let drafts = Drafts()
     let timeLog = TimeLog()
+    let meetLog = MeetLog()
     let descLog = DescLog()
     let meetings = Meetings()
     let dictation = Dictation()
@@ -417,6 +418,9 @@ final class AppModel: ObservableObject {
         for day in days {
             setHours(l, day, hours)
             if let mon = s.weekMonday { timeLog.put(mon, s.projectOf(l), l.task, day, hours > 0 ? t : nil) }
+            if let mon = s.weekMonday, hours <= 0 {
+                for e in meetingsOn(s, l, day) { meetLog.remove(mon, e.key); meetings.forget(mon, e.key) }
+            }
         }
         render(state ?? s)
     }
@@ -802,6 +806,12 @@ final class AppModel: ObservableObject {
                 "Undo all", destructive: true) { [weak self] in
             guard let self, let s = self.state else { return }
             if let mon = s.weekMonday { for (p, t, d) in self.descLog.dirty(mon) { self.descLog.forget(mon, p, t, d) } }
+            if let mon = s.weekMonday {
+                for e in self.meetLog.all(mon) {
+                    guard let k = e.target, let l = self.lineForTarget(s, k) else { continue }
+                    if l.row < 0 || self.edits[CellKey(row: l.row, day: e.day)] != nil { self.meetLog.remove(mon, e.key); self.meetings.forget(mon, e.key) }
+                }
+            }
             self.edits.removeAll()
             self.pending.removeAll()
             self.render(self.pageOnly(s))
@@ -1120,74 +1130,135 @@ final class AppModel: ObservableObject {
     func suggest(_ m: Meeting, _ targets: [MeetTarget]) -> MeetTarget? {
         if let k = meetings.lineFor(m.title), let t = targets.first(where: { $0.key == k }) { return t }
         let week = targets.filter { $0.key.hasPrefix("week:") }, list = targets.filter { $0.key.hasPrefix("new:") }
-        if let i = MeetingMatch.best(m.title, week.map { ($0.head, $0.line) }) { return week[i] }
-        if let i = MeetingMatch.best(m.title, list.map { ($0.head, $0.line) }) { return list[i] }
+        // Only when it's clear: the line chosen last time for this title, or the one project and line the title names.
+        if let i = MeetingMatch.confident(m.title, week.map { ($0.head, $0.line) }) { return week[i] }
+        if let i = MeetingMatch.confident(m.title, list.map { ($0.head, $0.line) }) { return list[i] }
         return nil
     }
 
-    /// Puts the chosen meetings' hours on the week, adding up meetings on the same line and day.
-    func addMeetings(_ pick: [Meeting], _ targetOf: [String: String]) {
-        guard let cur = state, let mon = cur.mondayDate, let week = cur.weekMonday else { return }
-        for m in pick {
-            guard let k = targetOf[m.key], k.hasPrefix("new:"), let o = jsonObject(String(k.dropFirst(4))) else { continue }
-            let p = PendingLine.from(o)
-            if !pending.contains(where: { $0.sameAs(p) }) && matchOnWeek(p, pageOnly(cur), []) == nil { pending.append(p) }
+    /// The line a meeting target names, on the week or added on this phone; nil if it isn't there.
+    func lineForTarget(_ s: PageState, _ k: String) -> Line? {
+        if k.hasPrefix("week:") {
+            let rest = String(k.dropFirst(5))
+            guard let bar = rest.firstIndex(of: "|") else { return nil }
+            let head = String(rest[..<bar]), task = String(rest[rest.index(after: bar)...])
+            return s.lines.first { s.projectOf($0) == head && $0.task == task }
         }
+        guard let o = jsonObject(String(k.dropFirst(4))) else { return nil }
+        let p = PendingLine.from(o)
+        if let e = pending.first(where: { $0.sameAs(p) }) { return s.lines.first { $0.row == rowOf(e) } }
+        return matchOnWeek(p, pageOnly(s), [])
+    }
+
+    private func ensureTargetLine(_ s: PageState, _ k: String) {
+        guard k.hasPrefix("new:"), let o = jsonObject(String(k.dropFirst(4))) else { return }
+        let p = PendingLine.from(o)
+        if !pending.contains(where: { $0.sameAs(p) }) && matchOnWeek(p, pageOnly(s), []) == nil { pending.append(p) }
+    }
+
+    /// The meetings on line `l` on day `d`, each with its own time.
+    func meetingsOn(_ s: PageState, _ l: Line, _ d: Int) -> [MeetEntry] {
+        guard let week = s.weekMonday else { return [] }
+        return meetLog.all(week).filter { e in e.day == d && e.target.flatMap { lineForTarget(s, $0) }?.row == l.row }
+    }
+
+    /// The meetings on day `d` that wait for a line.
+    func unassigned(_ s: PageState, _ d: Int) -> [MeetEntry] {
+        guard let week = s.weekMonday else { return [] }
+        return meetLog.all(week).filter { e in e.day == d && (e.target == nil || lineForTarget(s, e.target!) == nil) }
+    }
+
+    func removeMeeting(_ e: MeetEntry) {
+        guard let s = state, let week = s.weekMonday else { return }
+        meetLog.remove(week, e.key)
+        meetings.forget(week, e.key)
+        render(s)
+    }
+
+    /// Gives a waiting meeting its line: its hours go on that line and day, ready to save.
+    func assignMeeting(_ e: MeetEntry, _ k: String) {
+        guard let cur = state else { return }
+        ensureTargetLine(cur, k)
         render(cur)
         guard let s = state else { return }
-        func lineFor(_ k: String) -> Line? {
-            if k.hasPrefix("week:") {
-                let rest = String(k.dropFirst(5))
-                guard let bar = rest.firstIndex(of: "|") else { return nil }
-                let head = String(rest[..<bar]), task = String(rest[rest.index(after: bar)...])
-                return s.lines.first { s.projectOf($0) == head && $0.task == task }
-            }
-            guard let o = jsonObject(String(k.dropFirst(4))) else { return nil }
-            let p = PendingLine.from(o)
-            if let e = pending.first(where: { $0.sameAs(p) }) { return s.lines.first { $0.row == rowOf(e) } }
-            return matchOnWeek(p, pageOnly(s), [])
+        guard let l = lineForTarget(s, k), e.day < l.days.count, !l.days[e.day].locked else {
+            toast("That line can't take hours on this day."); return
         }
-        var slots: [CellKey: (Line, [Meeting])] = [:]
-        var order: [CellKey] = []
-        var skipped = 0
-        for m in pick {
-            guard let k = targetOf[m.key] else { continue }
-            let d = DateUtil.daysBetween(mon, m.begin)
-            guard let l = lineFor(k), s.dayLabels.indices.contains(d), d < l.days.count, !l.days[d].locked else { skipped += 1; continue }
-            let key = CellKey(row: l.row, day: d)
-            if slots[key] == nil { order.append(key); slots[key] = (l, []) }
-            slots[key]?.1.append(m)
+        var x = e; x.target = k
+        placeMeetings(s, l, e.day, [x])
+        meetings.remember(e.title, k)
+        render(s)
+        toast("Added \(shortHours(e.hours)) h on this phone. Tap Save to send it to PSOhub.")
+    }
+
+    /// Adds meetings' hours to line `l` on day `d` and keeps each meeting with its own start and end.
+    /// PSOhub has one hours box per line and day, so it gets their total.
+    private func placeMeetings(_ s: PageState, _ l: Line, _ d: Int, _ list: [MeetEntry]) {
+        guard let week = s.weekMonday else { return }
+        let add = list.reduce(0.0) { $0 + $1.hours }
+        if add <= 0 { return }
+        let before = cellHours(l, d)
+        setHours(l, d, before + add)
+        for e in list { meetLog.put(week, e) }
+        timeLog.put(week, s.projectOf(l), l.task, d, list.count == 1 && before == 0 ? Times(start: list[0].start, end: list[0].end) : nil)
+        if descOf(s, l, d).trimmingCharacters(in: .whitespaces).isEmpty {
+            var seenT = Set<String>()
+            let titles = meetingsOn(s, l, d).map { $0.title.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && seenT.insert($0).inserted }.joined(separator: "; ")
+            if !titles.isEmpty { putDesc(s, s.projectOf(l), l, [d], String(titles.prefix(500))) }
         }
+    }
+
+    /// Puts each chosen meeting on the week at its own day, start and end. One with a line adds its hours
+    /// to that line; one without waits on the week for the person to choose.
+    func addMeetings(_ pick: [Meeting], _ targetOf: [String: String]) {
+        guard let cur = state, let mon = cur.mondayDate, let week = cur.weekMonday else { return }
+        for m in pick { if let k = targetOf[m.key] { ensureTargetLine(cur, k) } }
+        render(cur)
+        guard let s = state else { return }
+        var skipped = 0, waiting = 0
         var total = 0.0
         var added: [String] = []
-        let cal = DateUtil.cal
-        for key in order {
-            guard let (line, ms) = slots[key] else { continue }
-            let minutes = ms.reduce(0) { $0 + $1.minutes }
-            let h = (Double(minutes) / 15).rounded() * 0.25
-            if h <= 0 { continue }
-            let before = cellHours(line, key.day)
-            setHours(line, key.day, before + h)
-            var t: Times?
-            if ms.count == 1, before == 0 {
-                let a = cal.dateComponents([.hour, .minute], from: ms[0].begin), b = cal.dateComponents([.hour, .minute], from: ms[0].end)
-                t = Times(start: (a.hour ?? 0) * 60 + (a.minute ?? 0), end: (b.hour ?? 0) * 60 + (b.minute ?? 0))
+        var cells: [CellKey: (Line, [MeetEntry])] = [:]
+        var order: [CellKey] = []
+        for m in pick {
+            let d = DateUtil.daysBetween(mon, m.begin)
+            guard s.dayLabels.indices.contains(d) else { skipped += 1; continue }
+            // Added before ("Add again"): take its earlier hours off first, so they aren't counted twice.
+            if let old = meetLog.all(week).first(where: { $0.key == m.key }) {
+                if let ok = old.target, let ol = lineForTarget(s, ok), old.day < ol.days.count, !ol.days[old.day].locked {
+                    setHours(ol, old.day, max(cellHours(ol, old.day) - old.hours, 0))
+                }
+                meetLog.remove(week, old.key)
             }
-            timeLog.put(week, s.projectOf(line), line.task, key.day, t)
-            if descOf(s, line, key.day).trimmingCharacters(in: .whitespaces).isEmpty {
-                var seenT = Set<String>()
-                let titles = ms.map { $0.title.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && seenT.insert($0).inserted }.joined(separator: "; ")
-                if !titles.isEmpty { putDesc(s, s.projectOf(line), line, [key.day], String(titles.prefix(500))) }
+            let (a, b) = MeetEntry.clockOf(m.begin, m.end)
+            let k = targetOf[m.key]
+            let e = MeetEntry(key: m.key, title: m.title, day: d, start: a, end: b, target: k)
+            if e.hours <= 0 { skipped += 1; continue }
+            let l = k.flatMap { lineForTarget(s, $0) }
+            if let k, let l {
+                guard d < l.days.count, !l.days[d].locked else { skipped += 1; continue }
+                let key = CellKey(row: l.row, day: d)
+                if cells[key] == nil { order.append(key); cells[key] = (l, []) }
+                cells[key]?.1.append(e)
+                meetings.remember(m.title, k)
+                total += e.hours
+            } else {
+                var x = e; x.target = nil
+                meetLog.put(week, x)
+                waiting += 1
             }
-            total += h
-            for m in ms { added.append(m.key); if let k = targetOf[m.key] { meetings.remember(m.title, k) } }
+            added.append(m.key)
         }
+        for key in order { if let (l, list) = cells[key] { placeMeetings(s, l, key.day, list) } }
         meetings.markAdded(week, added)
         render(s)
         let n = added.count
-        toast(n == 0 ? "No meetings were added. Their days may be locked or outside this week."
-              : "Added \(n) \(plural(n, "meeting", "meetings")) (\(shortHours(total)) h) on this phone. Tap Save to send them to PSOhub." +
-                (skipped > 0 ? " \(skipped) skipped: locked day or line not found." : ""))
+        var parts: [String] = []
+        if n - waiting > 0 { parts.append("Added \(n - waiting) \(plural(n - waiting, "meeting", "meetings")) (\(shortHours(total)) h) on this phone. Tap Save to send them to PSOhub.") }
+        if waiting > 0 { parts.append("\(waiting) \(plural(waiting, "meeting waits", "meetings wait")) for you to choose a line on its day.") }
+        if skipped > 0 { parts.append("\(skipped) skipped: locked day or outside this week.") }
+        toast(n == 0 ? "No meetings were added. Their days may be locked or outside this week." : parts.joined(separator: " "))
     }
 
     // MARK: - Coming back to the app

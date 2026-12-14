@@ -240,6 +240,68 @@ final class TimeLog {
         get { Times.decode(defaults.string(forKey: "time.last")) ?? Times(start: 9 * 60, end: 17 * 60) }
         set { defaults.set(newValue.encode(), forKey: "time.last") }
     }
+
+    /// Work hours officially start at 9:00 AM, so new times start there.
+    static let workStart = 9 * 60
+
+    /// New times start at 9:00 AM. They run for `hours` when the entry has hours, else as long as the last entry did.
+    func defaultTimes(_ hours: Double) -> Times {
+        let start = TimeLog.workStart
+        if hours > 0 { return Times(start: start, end: min(start + Int((hours * 60).rounded()), 24 * 60 - 1)) }
+        let l = last
+        let len = (15...(16 * 60)).contains(l.end - l.start) ? l.end - l.start : 8 * 60
+        return Times(start: start, end: min(start + len, 24 * 60 - 1), breakMin: l.breakMin < len ? l.breakMin : 0)
+    }
+}
+
+/// One meeting put on a week, with its own day, start and end. `target` is its timesheet line,
+/// or nil while it waits for the person to choose one; one without a line never goes to PSOhub.
+struct MeetEntry: Hashable, Identifiable {
+    let key: String
+    let title: String
+    let day: Int
+    let start: Int
+    let end: Int
+    var target: String?
+    var id: String { key }
+    var hours: Double { (Double(max(end - start, 0)) / 15).rounded() * 0.25 }
+
+    var json: [String: Any] {
+        var o: [String: Any] = ["k": key, "t": title, "d": day, "s": start, "e": end]
+        if let target { o["g"] = target }
+        return o
+    }
+
+    static func from(_ o: [String: Any]) -> MeetEntry {
+        let g = o["g"] as? String
+        return MeetEntry(key: o["k"] as? String ?? "", title: o["t"] as? String ?? "", day: o["d"] as? Int ?? 0,
+                         start: o["s"] as? Int ?? 0, end: o["e"] as? Int ?? 0, target: (g?.isEmpty ?? true) ? nil : g)
+    }
+
+    /// Minutes after midnight of a meeting's start and end on its own day; one running past midnight ends at midnight.
+    static func clockOf(_ begin: Date, _ end: Date) -> (Int, Int) {
+        let c = DateUtil.cal
+        let a = c.dateComponents([.hour, .minute], from: begin), b = c.dateComponents([.hour, .minute], from: end)
+        let s = (a.hour ?? 0) * 60 + (a.minute ?? 0)
+        let e = c.isDate(begin, inSameDayAs: end) ? (b.hour ?? 0) * 60 + (b.minute ?? 0) : 24 * 60
+        return (s, max(e, s))
+    }
+}
+
+/// The meetings put on each week, one entry per meeting.
+final class MeetLog {
+    func all(_ week: String) -> [MeetEntry] {
+        guard let d = defaults.string(forKey: "meetlog|" + week)?.data(using: .utf8),
+              let a = (try? JSONSerialization.jsonObject(with: d)) as? [[String: Any]] else { return [] }
+        return a.map(MeetEntry.from).sorted { ($0.day, $0.start) < ($1.day, $1.start) }
+    }
+    private func save(_ week: String, _ list: [MeetEntry]) {
+        let d = (try? JSONSerialization.data(withJSONObject: list.map(\.json))) ?? Data("[]".utf8)
+        defaults.set(String(data: d, encoding: .utf8), forKey: "meetlog|" + week)
+    }
+    /// Adds or replaces the entry with the same key.
+    func put(_ week: String, _ e: MeetEntry) { save(week, all(week).filter { $0.key != e.key } + [e]) }
+    func remove(_ week: String, _ key: String) { save(week, all(week).filter { $0.key != key }) }
 }
 
 /**

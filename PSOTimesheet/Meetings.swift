@@ -116,6 +116,10 @@ enum MeetingMatch {
         "re", "fw", "fwd", "teams", "zoom", "online", "invite", "updated", "accepted", "tentative", "session", "discussion",
         "review", "chat", "quick", "about", "from", "this", "that", "our", "your", "pty", "ltd", "group", "project", "au",
         "nz", "apac", "line", "internal", "services", "service", "support", "please", "other", "describe", "full",
+        "stand", "standup", "team", "planning", "status", "update", "updates", "time", "recording", "training", "hours",
+        "week", "workshop", "demo", "kick", "kickoff", "check", "touch", "base", "maximo", "implementation", "upgrade",
+        "client", "customer", "general", "admin", "leave", "holiday", "absence", "public", "lunch", "test", "testing",
+        "new", "all", "hands", "town", "hall", "one", "1on1", "phase", "task", "work", "mobile", "issue", "resolution",
     ]
     private static let prefix = Rx("^(re|fw|fwd|updated|accepted|tentative|canceled|cancelled)\\s*:\\s*")
     private static let nonWord = Rx("[^\\p{L}\\p{N}]+")
@@ -127,6 +131,28 @@ enum MeetingMatch {
     static func words(_ text: String) -> Set<String> {
         Set(norm(text).split(separator: " ").map(String.init)
             .filter { $0.count >= 3 && !stop.contains($0) && !$0.allSatisfy { $0.isNumber } })
+    }
+
+    /// The one line in `targets` (project, line) that `title` clearly names, or nil when it isn't clear.
+    /// A title word counts only when it belongs to the name of a single project; those words must all point
+    /// at the same project, and that project must have one line, or one line whose name shares a word with the title.
+    static func confident(_ title: String, _ targets: [(String, String)]) -> Int? {
+        let w = words(title)
+        if w.isEmpty || targets.isEmpty { return nil }
+        var heads: [String] = []
+        for t in targets where !heads.contains(t.0) { heads.append(t.0) }
+        let hw = Dictionary(uniqueKeysWithValues: heads.map { ($0, words($0)) })
+        var hits = Set<String>()
+        for x in w {
+            let owners = heads.filter { hw[$0]?.contains(x) == true }
+            if owners.count == 1 { hits.insert(owners[0]) }
+        }
+        guard hits.count == 1, let head = hits.first else { return nil }
+        let lines = targets.enumerated().filter { $0.element.0 == head }
+        if lines.count == 1 { return lines[0].offset }
+        let scored = lines.map { ($0.offset, words($0.element.1).intersection(w).count) }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
+        if scored.isEmpty || (scored.count > 1 && scored[0].1 == scored[1].1) { return nil }
+        return scored[0].0
     }
 
     /// Index of the best target for `title`, or nil when none shares a word. Project or customer words count double.

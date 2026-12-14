@@ -141,7 +141,7 @@ struct HoursSheet: View {
         days = req.startDays.filter { !locked($0) }
         let h = req.startHours ?? 0
         hours = h
-        let t = req.startTimes ?? model.timeLog.last
+        let t = req.startTimes ?? model.timeLog.defaultTimes(h)
         start = date(t.start)
         end = date(t.end)
         breakMin = t.breakMin

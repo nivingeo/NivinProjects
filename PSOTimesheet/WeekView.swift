@@ -143,12 +143,13 @@ struct WeekBody: View {
                     emptyCard
                 } else {
                     VStack(spacing: 8) {
-                        if shown.isEmpty {
+                        if shown.isEmpty && model.unassigned(s, day).isEmpty {
                             Text("No hours on this day yet. Tap Add time, hold the mic, or pick a task below.")
                                 .font(.subheadline).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 4)
                         }
                         ForEach(shown) { l in EntryRow(s: s, line: l, day: day) }
+                        UnassignedMeetings(s: s, day: day)
                         if !others.isEmpty {
                             if model.showAll || shown.isEmpty {
                                 ForEach(others) { l in EntryRow(s: s, line: l, day: day) }
@@ -252,17 +253,22 @@ struct EntryRow: View {
         let h = model.cellHours(line, day)
         let edited = model.edits[CellKey(row: line.row, day: day)] != nil || line.row < 0
         let times = model.timesOf(s, line, day)
+        let met = shownMeetings(h)
         let desc = model.descOf(s, line, day)
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(s.projectOf(line)).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                 Text(line.task).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink).lineLimit(2)
                 if !line.role.isEmpty { Text(line.role).font(.caption2).foregroundStyle(line.row < 0 ? Theme.accent : Theme.muted).lineLimit(1) }
-                if let times, h > 0 {
+                ForEach(met) { e in
+                    Text("🕘 \(DateUtil.clock(e.start)) – \(DateUtil.clock(e.end))  \(e.title)")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.green).lineLimit(2)
+                }
+                if met.isEmpty, let times, h > 0 {
                     Text("🕘 \(DateUtil.clock(times.start)) – \(DateUtil.clock(times.end))" + (times.breakMin > 0 ? " (\(times.breakMin) min break)" : ""))
                         .font(.caption).foregroundStyle(Theme.muted)
                 }
-                if !desc.isEmpty { Text("✎ " + desc).font(.caption).foregroundStyle(Theme.muted).lineLimit(2) }
+                if met.isEmpty && !desc.isEmpty { Text("✎ " + desc).font(.caption).foregroundStyle(Theme.muted).lineLimit(2) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
@@ -283,6 +289,13 @@ struct EntryRow: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 14).fill(edited ? Theme.editFill : Color.white))
+    }
+
+    /// The meetings on this entry, each at its own time, while their hours still fit in the entry's hours.
+    func shownMeetings(_ h: Double) -> [MeetEntry] {
+        let m = model.meetingsOn(s, line, day)
+        let sum = m.reduce(0.0) { $0 + $1.hours }
+        return sum <= h + 0.001 ? m : []
     }
 }
 
@@ -368,6 +381,45 @@ struct MonthView: View {
             RoundedRectangle(cornerRadius: 3).fill(c).frame(width: 12, height: 12)
                 .overlay(RoundedRectangle(cornerRadius: 3).stroke(Theme.line))
             Text(text)
+        }
+    }
+}
+
+/// The chosen day's meetings that have no line yet, each with Choose a line and Remove.
+struct UnassignedMeetings: View {
+    @EnvironmentObject var model: AppModel
+    let s: PageState
+    let day: Int
+    @State private var choosing: MeetEntry?
+
+    var body: some View {
+        let list = model.unassigned(s, day)
+        if !list.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("\(list.count) \(plural(list.count, "meeting", "meetings")) without a line").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
+                Text("Choose a line for each. Until then they stay on this phone and aren't sent to PSOhub.").font(.caption).foregroundStyle(Theme.muted)
+                ForEach(list) { e in
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(e.title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink).lineLimit(2)
+                            Text("🕘 \(DateUtil.clock(e.start)) – \(DateUtil.clock(e.end)) · \(shortHours(e.hours)) h").font(.caption).foregroundStyle(Theme.green)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Remove") { model.removeMeeting(e) }.font(.caption.weight(.semibold)).tint(Theme.muted)
+                        Button("Choose a line") { choosing = e }.font(.caption.weight(.semibold)).tint(Theme.teal)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(Theme.editFill))
+            .sheet(item: $choosing) { e in
+                let targets = model.meetTargets(s)
+                SearchPickView(title: "Line for “\(e.title)”", items: targets.map { ($0.title, $0.sub) }) { i in
+                    model.assignMeeting(e, targets[i].key)
+                }
+            }
         }
     }
 }

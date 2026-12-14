@@ -58,8 +58,10 @@ struct MeetingsSheet: View {
                         Section { Text("Your work Outlook calendar has no meetings for this week.").foregroundStyle(Theme.muted) }
                     } else {
                         Section {
+                            Text("Each meeting goes on its own day at its own start and end time. A meeting with no line waits on the week until you choose one; only meetings with a line go to PSOhub when you tap Save.")
+                                .font(.caption).foregroundStyle(Theme.muted)
                             HStack {
-                                Button("Tick all") { ticked = Set(meetings.filter { targetOf[$0.key] != nil && !added.contains($0.key) }.map(\.key)) }
+                                Button("Tick all") { ticked = Set(meetings.filter { !added.contains($0.key) }.map(\.key)) }
                                 Spacer()
                                 Button("Clear") { ticked = [] }
                             }
@@ -102,7 +104,7 @@ struct MeetingsSheet: View {
         return out
     }
 
-    var picked: [Meeting] { meetings.filter { ticked.contains($0.key) && targetOf[$0.key] != nil } }
+    var picked: [Meeting] { meetings.filter { ticked.contains($0.key) } }
 
     var addLabel: String {
         let mins = picked.reduce(0) { $0 + $1.minutes }
@@ -115,7 +117,7 @@ struct MeetingsSheet: View {
         let wasAdded = added.contains(m.key)
         return HStack(alignment: .top, spacing: 10) {
             Button {
-                if on { ticked.remove(m.key) } else if target != nil { ticked.insert(m.key) } else { choosingFor = m }
+                if on { ticked.remove(m.key) } else { ticked.insert(m.key) }
             } label: {
                 Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.title3).foregroundStyle(on ? Theme.green : Theme.muted)
             }
@@ -125,7 +127,7 @@ struct MeetingsSheet: View {
                 Text("\(DateUtil.format(m.begin, "h:mm a")) – \(DateUtil.format(m.end, "h:mm a")) · \(shortHours(Double(m.minutes) / 60)) h")
                     .font(.caption).foregroundStyle(Theme.muted)
                 Button { choosingFor = m } label: {
-                    Text(target.map { "→ \($0.title) · \($0.sub)" } ?? "Choose a line ›")
+                    Text(target.map { "→ \($0.title) · \($0.sub)" } ?? "No line yet · choose one ›")
                         .font(.caption).foregroundStyle(target == nil ? Theme.accent : Theme.teal).lineLimit(2)
                 }
                 .buttonStyle(.borderless)
@@ -160,10 +162,8 @@ struct MeetingsSheet: View {
         var map: [String: String] = [:]
         var tick: Set<String> = []
         for m in meetings {
-            if let t = model.suggest(m, targets) {
-                map[m.key] = t.key
-                if !added.contains(m.key) { tick.insert(m.key) }
-            }
+            if let t = model.suggest(m, targets) { map[m.key] = t.key }
+            if !added.contains(m.key) { tick.insert(m.key) }
         }
         targetOf = map
         ticked = tick
