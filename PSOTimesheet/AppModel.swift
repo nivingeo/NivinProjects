@@ -32,6 +32,8 @@ struct HoursRequest: Identifiable {
     var descProject: String? = nil
     /// A line added on the phone, which the sheet can take off again.
     var removable: PendingLine? = nil
+    /// A line already in PSOhub, which the sheet offers to delete unless PSOhub shows it as approved.
+    var deletable: Line? = nil
     /// Hours, days, start and end times, and the description (nil when the sheet has no description box).
     let done: (Double, Set<Int>, Times?, String?) -> Void
 }
@@ -156,6 +158,18 @@ final class AppModel: ObservableObject {
 
     func signIn(_ email: String, _ password: String, remember: Bool) async {
         screen = .busy("Signing in…")
+        // After a sign-out PSOhub's page may still be opening: wait for its sign-in form first.
+        let (first, opened) = await bridge.waitFor(30, until: { $0.login || $0.app })
+        guard opened, let first else {
+            screen = .login("PSOhub didn't open. Check your internet connection and try again.")
+            return
+        }
+        if first.app {
+            Settings.email = email
+            Settings.password = remember ? password : nil
+            await openTimesheet()
+            return
+        }
         let r = await bridge.login(email, password)
         guard r == "ok" else {
             screen = .login("PSOhub's sign-in page looks different than expected (\(r ?? "no answer")). Use \"Sign in on PSOhub's page\".")
@@ -250,16 +264,22 @@ final class AppModel: ObservableObject {
     func signOut() {
         confirm("Sign out?", "The app will forget your saved password.", "Sign out", destructive: true) { [weak self] in
             guard let self else { return }
+            // Show the sign-in screen at once; PSOhub's page is cleared behind it.
+            self.bridge.cancelWaits()
+            if self.jobRunning { self.bridge.stopJob() }
+            Settings.password = nil
+            self.triedAutoLogin = true
+            self.pulledThisLaunch = false
+            self.edits.removeAll()
+            self.pending.removeAll()
+            self.draftsLoaded = false
+            self.state = nil
+            self.sheet = nil
+            self.screen = .login(nil)
             Task {
-                Settings.password = nil
-                self.triedAutoLogin = true
-                self.pulledThisLaunch = false
+                self.bridge.stopLoading()
                 await self.bridge.clearSession()
-                self.edits.removeAll()
-                self.pending.removeAll()
-                self.draftsLoaded = false
-                self.state = nil
-                self.start()
+                self.bridge.load()
             }
         }
     }
@@ -532,6 +552,68 @@ final class AppModel: ObservableObject {
             toast(existing != nil ? "Hours added to \(p.title). Tap Save to send them to PSOhub."
                               : "\(p.title) added on this phone. Tap Save to send it to PSOhub.")
         }
+    }
+
+    // MARK: - Deleting a line in PSOhub
+
+    /// Asks before deleting a line in PSOhub. A line PSOhub shows as approved is never deleted.
+    func askDeleteLine(_ l: Line) {
+        guard let cur = state else { return }
+        if l.approved || !l.canDelete {
+            say("This line can't be deleted", "PSOhub shows \(l.task) as approved, so the app leaves it as it is.")
+            return
+        }
+        let saved = l.days.reduce(0) { $0 + $1.hours }
+        let unsaved = edits.keys.filter { $0.row == l.row }.count
+        var text = "\(l.task)\n\(cur.projectOf(l))\n\n"
+        text += saved > 0 ? "Its \(shortHours(saved)) h in PSOhub this week are deleted with it." : "It has no hours in PSOhub this week."
+        if unsaved > 0 { text += " The \(plural(unsaved, "change", "changes")) waiting on this phone for it go too." }
+        text += "\n\nThis can't be undone from the app. Nothing is submitted for approval."
+        confirm("Delete this line from PSOhub?", text, "Delete", destructive: true) { [weak self] in
+            Task { await self?.deleteLine(l) }
+        }
+    }
+
+    func deleteLine(_ l: Line) async {
+        guard let cur = state, let gone = lineNames(cur)[l.row] else { return }
+        let before = cur.lines.filter { $0.row >= 0 }.count
+        let base = String(gone[..<(gone.lastIndex(of: "#") ?? gone.endIndex)])
+        let n = Int(gone.split(separator: "#").last ?? "") ?? 1
+        let entries = draftEntries(cur)
+        let project = cur.projectOf(l)
+        let twins = cur.lines.filter { $0.row >= 0 && cur.projectOf($0) == project && $0.task == l.task }.count
+        guard let res = await runJob("remove", ["row": l.row, "task": l.task], timeout: 60, title: "Deleting the line in PSOhub…") else { return }
+        switch res {
+        case .failure(let e):
+            await refresh()
+            say("Nothing was deleted", "PSOhub didn't delete \(l.task): \(e.message)")
+            return
+        case .success(let r):
+            if !((r["removed"] as? Bool) ?? false) {
+                await refresh()
+                say("This line can't be deleted", "PSOhub shows \(l.task) as approved, so the app left it as it is.")
+                return
+            }
+        }
+        let mon = cur.weekMonday
+        if let mon, twins <= 1 {
+            for d in l.days.indices { timeLog.put(mon, project, l.task, d, nil); descLog.forget(mon, project, l.task, d) }
+        }
+        // Changes waiting on the phone follow their own lines; a second copy of the same line moves up one.
+        let kept: [DraftEntry] = entries.compactMap { e in
+            if e.line == gone { return nil }
+            if e.line.hasPrefix(base + "#"), let k = Int(e.line.split(separator: "#").last ?? ""), k > n {
+                return DraftEntry(line: "\(base)#\(k - 1)", day: e.day, hours: e.hours)
+            }
+            return e
+        }
+        drafts.save(mon, pending, kept)
+        edits.removeAll()
+        reloadDrafts = true
+        screen = .busy("Reading the week again…")
+        let (ns, ok) = await bridge.waitFor(15, until: { $0.gridReady && ($0.noLines || $0.lines.count < before) })
+        if ok, let ns { render(ns) } else { await refresh() }
+        toast("Deleted \(l.task) from PSOhub.")
     }
 
     func removePending(_ p: PendingLine) {
@@ -1373,7 +1455,8 @@ final class AppModel: ObservableObject {
             startHours: first < l.days.count ? cellHours(l, first) : 0,
             startTimes: existingTimes(s, l, on),
             descProject: s.projectOf(l),
-            removable: pendingAt(l.row)
+            removable: pendingAt(l.row),
+            deletable: l.row >= 0 ? l : nil
         ) { [weak self] h, d, t, desc in
             guard let self, let cur = self.state else { return }
             let line = cur.lines.first { $0.row == l.row } ?? l

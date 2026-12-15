@@ -38,6 +38,12 @@ private let defaults = UserDefaults.standard
  The customers, projects and line IDs PSOhub offers, kept on the phone so the
  pickers open at once and nothing is read twice. A pull reads only what is missing.
  */
+/// A line ID found by a search, with the project it belongs to.
+struct LineHit: Hashable {
+    var item: CatalogItem
+    var line: String
+}
+
 final class Catalog {
     private(set) var items: [CatalogItem] = []
     private var projectsRead: Set<String>
@@ -76,7 +82,7 @@ final class Catalog {
             if k[it.key] == nil { k[it.key] = it }
             let ck = key(it.tab, it.customer)
             if !(pb[ck] ?? []).contains(it.project) { pb[ck, default: []].append(it.project) }
-            st[it.key] = (it.customer + " " + it.project + " " + it.lines.joined(separator: " ")).lowercased()
+            st[it.key] = Catalog.searchable(it.customer, it.project, it.tasks.joined(separator: " "), it.role, it.lines.joined(separator: " "))
         }
         byKey = k; projectsBy = pb; searchText = st
         var cb: [String: [String]] = [:]
@@ -184,10 +190,44 @@ final class Catalog {
 
     /// Projects whose customer, name or line IDs hold every word of the query.
     func search(_ query: String) -> [CatalogItem] {
-        let words = query.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let words = Catalog.searchWords(query)
         return items.filter { it in
             !it.project.isEmpty && (words.isEmpty || (searchText[it.key].map { t in words.allSatisfy { t.contains($0) } } ?? false))
         }
+    }
+
+    /// Projects whose customer, project, tasks and role hold every word, and line IDs that do once their own text is added.
+    func searchAll(_ query: String) -> (projects: [CatalogItem], lines: [LineHit]) { Catalog.searchAll(items, query) }
+
+    /// Lower case, with a second copy where _ - . / ( ) become spaces, so "yvw" finds "AU_YVW_Professional".
+    static func searchable(_ parts: String...) -> String {
+        let t = parts.joined(separator: " ").lowercased()
+        let spaced = t.replacingOccurrences(of: "[_\\-./()|,:;]+", with: " ", options: .regularExpression)
+        return t + " " + spaced
+    }
+
+    static func searchWords(_ query: String) -> [String] {
+        query.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    static func searchAll(_ items: [CatalogItem], _ query: String) -> (projects: [CatalogItem], lines: [LineHit]) {
+        let words = searchWords(query)
+        if words.isEmpty { return (items.filter { !$0.project.isEmpty }, []) }
+        var projects: [CatalogItem] = []
+        var lines: [LineHit] = []
+        for it in items where !it.project.isEmpty {
+            let head = searchable(it.customer, it.project, it.tasks.joined(separator: " "), it.role)
+            if words.allSatisfy({ head.contains($0) }) { projects.append(it); continue }
+            for l in it.lines {
+                let t = head + " " + searchable(l)
+                if words.allSatisfy({ t.contains($0) }) { lines.append(LineHit(item: it, line: l)) }
+            }
+        }
+        // Line IDs that hold a word themselves come first.
+        let ranked = lines.enumerated().map { (i, h) -> (Int, Int, LineHit) in
+            let t = searchable(h.line); return (words.filter { t.contains($0) }.count, i, h)
+        }
+        return (projects, ranked.sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }.map { $0.2 })
     }
 
     var lineCount: Int { items.reduce(0) { $0 + $1.lines.count } }

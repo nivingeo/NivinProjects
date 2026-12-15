@@ -148,6 +148,38 @@
     var withInput = c.slice(3).filter(function (x) { return x.querySelector('input'); });
     return withInput;
   }
+  /* PSOhub's own delete button at the end of a line, or null. */
+  function deleteButton(r) {
+    var re = /delete|remove|trash|\bbin\b/i;
+    var bs = Array.prototype.slice.call(r.querySelectorAll('button,[role=button]'));
+    var named = bs.filter(function (b) {
+      var bits = [b.getAttribute('aria-label'), b.getAttribute('title'), b.getAttribute('data-testid'),
+        typeof b.className === 'string' ? b.className : (b.className && b.className.baseVal)];
+      Array.prototype.forEach.call(b.querySelectorAll('svg,use,i,span,img'), function (x) {
+        bits.push(x.getAttribute('data-testid'), x.getAttribute('class'), x.getAttribute('href'), x.getAttribute('xlink:href'), x.getAttribute('alt'));
+      });
+      return re.test(bits.filter(Boolean).join(' ')) || re.test(textOf(b));
+    });
+    if (named.length) return named[named.length - 1];
+    var c = cellsOf(r), last = c[c.length - 1];
+    if (last && c.length > 3 && !last.querySelector('input')) return last.querySelector('button,[role=button]');
+    return null;
+  }
+  function buttonOff(b) { return !b || b.disabled || b.getAttribute('aria-disabled') === 'true'; }
+  /* A line PSOhub has approved, invoiced or locked: a day with hours that can't be changed, or a status that says so. */
+  function lineApproved(r, days) {
+    if (days.some(function (d) { return d.locked && (parseHoursJs(d.value) || 0) > 0; })) return true;
+    var c = cellsOf(r);
+    return c.slice(2).some(function (x) { return !x.querySelector('input') && /\b(approved|invoiced)\b/i.test(textOf(x)); });
+  }
+  function parseHoursJs(v) {
+    v = String(v || '').trim().replace(',', '.');
+    var m = /^(\d+):(\d{1,2})$/.exec(v);
+    if (m) return parseInt(m[1], 10) + parseInt(m[2], 10) / 60;
+    var n = parseFloat(v);
+    return isNaN(n) ? 0 : n;
+  }
+
   /* The day's description button, which PSOhub shows when the pointer is over the cell. */
   /* On a day with hours PSOhub shows the button as a small icon with no name, right after the hours box;
      on an empty day it is named "Description empty" and shows on hover. */
@@ -204,7 +236,9 @@
         task: task,
         role: c[1] ? textOf(c[1]) : '',
         total: c[2] ? textOf(c[2]) : '',
-        days: days
+        days: days,
+        approved: lineApproved(r, days),
+        canDelete: !buttonOff(deleteButton(r))
       });
     });
     var dayLabels = [];
@@ -1112,6 +1146,38 @@
       return { created: lineCount() > before, lines: lineCount(), before: before };
     },
     cancel: async function () { await cancelForm(); return { open: !!lineForm() }; },
+    /* {row, task}: deletes one line with PSOhub's own delete button. Never an approved or locked line. */
+    remove: async function (a) {
+      var r = rows()[a.row];
+      if (!r) throw new Error('That line is no longer on the week');
+      var first = textOf(cellsOf(r)[0] || r);
+      if (a.task && first.indexOf(a.task) < 0) throw new Error('The lines on the week have moved. Tap ⟳ and try again');
+      var days = dayCells(r).map(function (cell) {
+        var inp = cell.querySelector('input');
+        return { value: inp ? inp.value : '', locked: !inp || inp.disabled || inp.readOnly };
+      });
+      if (lineApproved(r, days)) return { removed: false, why: 'approved' };
+      var b = deleteButton(r);
+      if (!b) throw new Error('PSOhub shows no delete button on that line');
+      if (buttonOff(b)) return { removed: false, why: 'approved' };
+      var before = lineCount();
+      job.step = 'Deleting the line';
+      clickEl(b);
+      /* PSOhub may ask first. Answer only a question that is about deleting. */
+      var ask = await waitUntil(function () {
+        if (lineCount() < before) return 'gone';
+        return dialogs().filter(function (d) { return /delete|remove/i.test(textOf(d)) && !lineForm(); })[0] || null;
+      }, 4000);
+      if (ask && ask !== 'gone') {
+        var yes = within(ask, 'button', /^(Yes|Delete|Remove|Confirm|OK)\b/i).filter(function (x) { return !/cancel|no\b/i.test(textOf(x)); })[0];
+        if (!yes) { var no = within(ask, 'button', /^(Cancel|No)\b/i)[0]; if (no) clickEl(no); throw new Error('PSOhub asked something unexpected, so nothing was deleted'); }
+        clickEl(yes);
+      }
+      var gone = await waitUntil(function () { return lineCount() < before; }, 8000);
+      if (!gone) throw new Error('PSOhub did not delete the line');
+      await settleNet(2500);
+      return { removed: true, lines: lineCount() };
+    },
     /* {row, day, text}: writes a day's description through PSOhub's own Edit description box. */
     describe: async function (a) {
       var r = rows()[a.row];

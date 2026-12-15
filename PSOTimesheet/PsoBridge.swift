@@ -27,6 +27,7 @@ final class PsoBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func load() { web.load(URLRequest(url: PsoBridge.baseURL)) }
+    func stopLoading() { web.stopLoading() }
 
     // MARK: - Calling pso.js
 

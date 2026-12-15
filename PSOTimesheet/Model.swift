@@ -15,6 +15,10 @@ struct Line: Hashable, Identifiable {
     var role: String
     var total: String
     var days: [DayCell]
+    /// PSOhub shows the line as approved or invoiced, so it can't be deleted.
+    var approved = false
+    /// PSOhub shows a delete button for the line that can be pressed.
+    var canDelete = false
     var id: Int { row }
 }
 
@@ -75,7 +79,8 @@ struct PageState {
                 let days = ((lo["days"] as? [[String: Any]]) ?? []).map {
                     DayCell(value: $0.str("value"), locked: $0.bool("locked"), desc: $0.str("desc"))
                 }
-                lines.append(Line(row: lo.int("row"), task: lo.str("task"), role: lo.str("role"), total: lo.str("total"), days: days))
+                lines.append(Line(row: lo.int("row"), task: lo.str("task"), role: lo.str("role"), total: lo.str("total"), days: days,
+                                  approved: lo.bool("approved"), canDelete: lo.bool("canDelete")))
             }
             s.groups.append(LineGroup(title: g.str("title"), lines: lines))
         }

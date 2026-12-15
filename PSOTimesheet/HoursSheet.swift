@@ -86,6 +86,19 @@ struct HoursSheet: View {
                 if let problem {
                     Section { Text(problem).foregroundStyle(.red) }
                 }
+                if let l = req.deletable {
+                    Section {
+                        if l.approved {
+                            Text("PSOhub shows this line as approved, so it can't be deleted.")
+                                .font(.footnote).foregroundStyle(Theme.muted)
+                        } else if l.canDelete {
+                            Button("Delete this line", role: .destructive) {
+                                dismiss()
+                                DispatchQueue.main.async { model.askDeleteLine(l) }
+                            }
+                        }
+                    }
+                }
                 if let p = req.removable {
                     Section {
                         Button("Remove this new line", role: .destructive) {

@@ -22,8 +22,27 @@ struct AddTimeSheet: View {
                             }
                         }
                     }
-                    let items = catalogItems
-                    Section("All your projects (\(model.catalog.projectCount))") {
+                    let found = model.catalog.searchAll(query)
+                    let items = sortItems(found.projects)
+                    let searching = !Catalog.searchWords(query).isEmpty
+                    if searching, let s = model.state, s.groups.allSatisfy({ g in directKinds.contains(g.title) || !matches(g.title + " " + g.lines.map(\.task).joined(separator: " ")) }) {
+                        Section { Text("Nothing on this week matches \u{201C}\(query)\u{201D}.").font(.footnote).foregroundStyle(Theme.muted) }
+                    }
+                    if !found.lines.isEmpty {
+                        Section("Matching line IDs (\(found.lines.count))") {
+                            ForEach(Array(found.lines.prefix(50).enumerated()), id: \.offset) { _, h in
+                                let on = model.state?.lines.contains { $0.task == h.line } ?? false
+                                Button { model.takeNew(pending(h.item, h.line)) } label: {
+                                    row(h.line, (h.item.tab == "Internal" ? "Internal · " : "") + h.item.customer + " - " + h.item.project
+                                        + (on ? " · On this week" : " · Adds to this week"))
+                                }
+                            }
+                            if found.lines.count > 50 {
+                                Text("Showing 50 of \(found.lines.count). Add another word to narrow it down.").font(.footnote).foregroundStyle(Theme.muted)
+                            }
+                        }
+                    }
+                    Section(searching ? "Matching projects (\(items.count))" : "All your projects (\(model.catalog.projectCount))") {
                         if model.catalog.projectCount == 0 {
                             Button { Task { await model.syncAll() } } label: {
                                 Label("Pull your projects from PSOhub", systemImage: "arrow.down.circle")
@@ -50,7 +69,7 @@ struct AddTimeSheet: View {
                     }
                 }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search projects and tasks")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search customer, project, task or line ID")
             .navigationTitle("Add time")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -68,20 +87,18 @@ struct AddTimeSheet: View {
         }
     }
 
-    var catalogItems: [CatalogItem] {
-        model.catalog.items
-            .filter { !$0.project.isEmpty && matches([$0.customer, $0.project, $0.lines.joined(separator: " ")].joined(separator: " ")) }
-            .sorted { a, b in
-                if a.tab != b.tab { return a.tab == "Project" }
-                if a.customer != b.customer { return a.customer.localizedCaseInsensitiveCompare(b.customer) == .orderedAscending }
-                return a.project.localizedCaseInsensitiveCompare(b.project) == .orderedAscending
-            }
+    func sortItems(_ list: [CatalogItem]) -> [CatalogItem] {
+        list.sorted { a, b in
+            if a.tab != b.tab { return a.tab == "Project" }
+            if a.customer != b.customer { return a.customer.localizedCaseInsensitiveCompare(b.customer) == .orderedAscending }
+            return a.project.localizedCaseInsensitiveCompare(b.project) == .orderedAscending
+        }
     }
 
+    /// Every word of the search is in the text, ignoring case and separators such as _ - . ( ).
     func matches(_ text: String) -> Bool {
-        let words = query.lowercased().split(separator: " ")
-        let hay = text.lowercased()
-        return words.allSatisfy { hay.contains($0) }
+        let hay = Catalog.searchable(text)
+        return Catalog.searchWords(query).allSatisfy { hay.contains($0) }
     }
 
     func row(_ title: String, _ sub: String) -> some View {
