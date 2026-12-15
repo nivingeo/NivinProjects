@@ -86,14 +86,17 @@ struct HoursSheet: View {
                     Section { Text(problem).foregroundStyle(.red) }
                 }
                 if let l = req.deletable {
+                    let deletableDays = !l.approved && l.days.contains { $0.hours > 0 && !$0.locked }
+                    let emptyLine = l.days.allSatisfy { $0.hours <= 0 }
                     Section {
                         if l.approved {
                             Text("PSOhub shows this line as approved, so it can't be deleted.")
                                 .font(.footnote).foregroundStyle(Theme.muted)
-                        } else if l.canDelete {
-                            Button("Delete this line", role: .destructive) {
+                        } else if deletableDays || (emptyLine && l.canDelete) {
+                            Button(deletableDays ? "Delete the chosen days from PSOhub" : "Delete this line", role: .destructive) {
+                                let chosen = days
                                 dismiss()
-                                DispatchQueue.main.async { model.askDeleteLine(l) }
+                                DispatchQueue.main.async { model.askDeleteLine(l, chosen) }
                             }
                         }
                     }

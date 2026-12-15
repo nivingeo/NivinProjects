@@ -74,7 +74,7 @@
       }
     } catch (e) {}
   }
-  if (window.__pso && window.__pso.v === 8) return;
+  if (window.__pso && window.__pso.v === 9) return;
 
   var T = function (s) { return (s || '').replace(/\s+/g, ' ').trim(); };
   var MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
@@ -1040,13 +1040,28 @@
   }
   function calOn() { return /\/calendar\/?$/.test(location.pathname); }
   function listOn() { return /\/list\/?$/.test(location.pathname); }
+  /* The calendar's day columns. A day's heading is only as wide as its text ("15 TUE"), so each column
+     runs from halfway to the day before to halfway to the day after. */
   function dayHeads() {
-    return byText('[role=columnheader],th,button', /^\d{1,2}\s+(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*$/i).map(function (h) {
+    var seen = {};
+    var heads = byText('[role=columnheader],th,button', /^\d{1,2}\s+(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*$/i).map(function (h) {
       var m = /^(\d{1,2})\s+(\w{3})/i.exec(textOf(h));
       var r = h.getBoundingClientRect();
       var name = m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
-      return { day: DAYS.indexOf(name), date: +m[1], left: r.left, right: r.right };
-    }).filter(function (d) { return d.day >= 0 && d.right > d.left; });
+      return { day: DAYS.indexOf(name), date: +m[1], left: r.left, right: r.right, mid: (r.left + r.right) / 2 };
+    }).filter(function (d) {
+      if (d.day < 0 || d.right <= d.left || seen[d.day]) return false;
+      seen[d.day] = true;
+      return true;
+    }).sort(function (a, b) { return a.mid - b.mid; });
+    heads.forEach(function (h, i) {
+      var prev = heads[i - 1], next = heads[i + 1];
+      var half = prev ? (h.mid - prev.mid) / 2 : next ? (next.mid - h.mid) / 2 : (h.right - h.left) / 2;
+      var half2 = next ? (next.mid - h.mid) / 2 : half;
+      h.left = Math.min(h.left, h.mid - half);
+      h.right = Math.max(h.right, h.mid + half2);
+    });
+    return heads;
   }
   /* Every entry the calendar draws, with its day, start and end in minutes after midnight, and hours. */
   function calEntries() {
@@ -1058,7 +1073,7 @@
     hits.forEach(function (el) {
       var m = ENTRY_RE.exec(textOf(el));
       var r = el.getBoundingClientRect(), cx = r.left + Math.min(r.width / 2, 12);
-      var h = heads.filter(function (d) { return cx >= d.left - 1 && cx <= d.right + 1; })[0];
+      var h = heads.filter(function (d) { return cx >= d.left && cx < d.right; })[0];
       if (!h) return;
       var start = clockMins(m[1], m[2], m[3] || m[6]), end = clockMins(m[4], m[5], m[6] || m[3]);
       if (end <= start) end += 24 * 60;
@@ -1117,6 +1132,60 @@
     if (c) clickEl(c);
     await waitUntil(function () { return !entryBox(); }, 5000);
     await sleep(300);
+  }
+  /* The button that says yes in PSOhub's "Are you sure you want to delete…?" box. */
+  function yesButton(ask) {
+    return within(ask, 'button', /^(Proceed|Yes|Delete|Remove|Confirm|OK|Continue)\b/i).filter(function (x) { return !/cancel|no\b/i.test(textOf(x)); })[0];
+  }
+  /* PSOhub's question box about deleting, other than the entry's own edit box. */
+  function deleteAsk() {
+    var box = entryBox();
+    return dialogs().filter(function (d) { return d !== box && !d.contains(box) && /sure|delete|remove/i.test(textOf(d)) && !lineForm(); })[0] || null;
+  }
+  /* Deletes the entry of line [it] on its day in the Calendar view, and nothing else. */
+  async function deleteOne(it) {
+    var like = function () {
+      return calEntries().filter(function (e) { return e.day === it.day && sameProject(it.project, e) && Math.abs(e.hours - it.hours) < 0.01; });
+    };
+    var order = like();
+    if (!it.code && order.length !== 1) throw new Error('PSOhub\'s calendar shows ' + (order.length ? order.length + ' entries' : 'no entry') + ' like it on that day');
+    if (!order.length) throw new Error('PSOhub\'s calendar shows no entry for it on that day');
+    var before = order.length;
+    for (var i = 0; i < order.length && i < 8; i++) {
+      if (job.stop) throw new Error('Stopped');
+      var sig = function (e) { return e.day + '|' + e.start + '|' + e.end + '|' + e.hours + '|' + e.project + '|' + e.task; };
+      var nth = order.slice(0, i).filter(function (e) { return sig(e) === sig(order[i]); }).length;
+      var again = like().filter(function (e) { return sig(e) === sig(order[i]); })[nth];
+      if (!again) continue;
+      clickEl(again.el);
+      var d = await waitUntil(entryBox, 6000);
+      if (!d) throw new Error('PSOhub\'s edit box for the entry didn\'t open');
+      if (it.code) {
+        var right = await waitUntil(function () { var x = entryBox(); return x && textOf(x).indexOf(it.code) >= 0; }, 2500);
+        if (!right) { await closeEntryBox(); continue; }
+      }
+      if (it.project && !sameProject(it.project, { project: textOf(d), customer: '' })) { await closeEntryBox(); continue; }
+      var del = within(entryBox() || d, 'button', /^Delete$/)[0];
+      if (!del || buttonOff(del)) { await closeEntryBox(); throw new Error('PSOhub won\'t delete this entry (approved or locked)'); }
+      job.step = 'Deleting the entry';
+      clickEl(del);
+      var ask = await waitUntil(function () { return deleteAsk() || (!entryBox() ? 'shut' : null); }, 4000);
+      if (ask && ask !== 'shut') {
+        var yes = yesButton(ask);
+        if (!yes) {
+          var no = within(ask, 'button', /^(Cancel|No)\b/i)[0]; if (no) clickEl(no);
+          await closeEntryBox();
+          throw new Error('PSOhub asked something unexpected, so nothing was deleted');
+        }
+        clickEl(yes);
+      }
+      await waitUntil(function () { return !entryBox() && !deleteAsk(); }, 8000);
+      await settleNet(3000);
+      var gone = await waitUntil(function () { return like().length < before; }, 6000);
+      if (!gone) { await closeEntryBox(); throw new Error('PSOhub still shows the entry'); }
+      return { deleted: true };
+    }
+    throw new Error('PSOhub\'s calendar shows no entry for that line on that day');
   }
   async function showCalendar(fullWeek) {
     if (!calOn()) {
@@ -1348,7 +1417,7 @@
         return dialogs().filter(function (d) { return /delete|remove/i.test(textOf(d)) && !lineForm(); })[0] || null;
       }, 4000);
       if (ask && ask !== 'gone') {
-        var yes = within(ask, 'button', /^(Yes|Delete|Remove|Confirm|OK)\b/i).filter(function (x) { return !/cancel|no\b/i.test(textOf(x)); })[0];
+        var yes = yesButton(ask);
         if (!yes) { var no = within(ask, 'button', /^(Cancel|No)\b/i)[0]; if (no) clickEl(no); throw new Error('PSOhub asked something unexpected, so nothing was deleted'); }
         clickEl(yes);
       }
@@ -1437,6 +1506,37 @@
         await showList();
       }
       return { set: set, entries: entries, stopped: !!job.stop };
+    },
+    /* {monday, items:[{row, day, code, project, hours}]}: deletes those days' entries of a line in the
+       Calendar view. Other days of the line stay. */
+    removeDays: async function (a) {
+      var items = a.items || [];
+      var label = weekLabel();
+      var weekend = items.some(function (x) { return x.day >= 5; });
+      var done = [];
+      job.step = 'Opening PSOhub\'s calendar';
+      try {
+        await showCalendar(weekend);
+        if (label && weekLabel() && weekLabel() !== label) throw new Error('PSOhub\'s calendar opened another week');
+        await waitUntil(function () { return calEntries().length >= (a.expect || 0); }, 6000);
+        for (var i = 0; i < items.length; i++) {
+          if (job.stop) break;
+          job.step = 'Deleting ' + (i + 1) + ' of ' + items.length;
+          try {
+            await deleteOne(items[i]);
+            done.push({ day: items[i].day, ok: true });
+          } catch (e) {
+            await closeEntryBox();
+            if (job.stop) break;
+            done.push({ day: items[i].day, ok: false, why: (e && e.message) || String(e) });
+          }
+        }
+      } finally {
+        await closeEntryBox();
+        job.step = 'Back to the week';
+        await showList();
+      }
+      return { done: done, stopped: !!job.stop };
     }
   };
   function startJob(name, argsJson) {
@@ -1457,7 +1557,7 @@
   }
 
   window.__pso = {
-    v: 8,
+    v: 9,
     state: function () { return JSON.stringify(readState()); },
     stopJob: function () { if (!job.done) job.stop = true; return 'ok'; },
 

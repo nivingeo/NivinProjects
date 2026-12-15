@@ -78,6 +78,7 @@ final class AppModel: ObservableObject {
     let catalog = Catalog()
     let drafts = Drafts()
     let timeLog = TimeLog()
+    static let outlookNote = "Added to PSOhub from Outlook calendar"
     let meetLog = MeetLog()
     let descLog = DescLog()
     let meetings = Meetings()
@@ -561,22 +562,102 @@ final class AppModel: ObservableObject {
 
     // MARK: - Deleting a line in PSOhub
 
-    /// Asks before deleting a line in PSOhub. A line PSOhub shows as approved is never deleted.
-    func askDeleteLine(_ l: Line) {
+    /// Asks, then deletes the line's entries on the `chosen` days that have hours in PSOhub, through each
+    /// entry's own Delete in PSOhub's calendar. The line's other days stay. A line with no hours at all
+    /// this week is deleted whole, with PSOhub's own delete button. An approved line is never deleted.
+    func askDeleteLine(_ l: Line, _ chosen: Set<Int>) {
         guard let cur = state else { return }
-        if l.approved || !l.canDelete {
+        func dayName(_ d: Int) -> String { d < cur.dayLabels.count ? cur.dayLabels[d] : "day \(d + 1)" }
+        if l.approved {
             say("This line can't be deleted", "PSOhub shows \(l.task) as approved, so the app leaves it as it is.")
             return
         }
+        let target = chosen.filter { $0 < l.days.count && !l.days[$0].locked && l.days[$0].hours > 0 }.sorted()
         let saved = l.days.reduce(0) { $0 + $1.hours }
-        let unsaved = edits.keys.filter { $0.row == l.row }.count
-        var text = "\(l.task)\n\(cur.projectOf(l))\n\n"
-        text += saved > 0 ? "Its \(shortHours(saved)) h in PSOhub this week are deleted with it." : "It has no hours in PSOhub this week."
-        if unsaved > 0 { text += " The \(plural(unsaved, "change", "changes")) waiting on this phone for it go too." }
-        text += "\n\nThis can't be undone from the app. Nothing is submitted for approval."
-        confirm("Delete this line from PSOhub?", text, "Delete", destructive: true) { [weak self] in
-            Task { await self?.deleteLine(l) }
+        if target.isEmpty {
+            if saved > 0 {
+                let have = l.days.indices.filter { l.days[$0].hours > 0 && !l.days[$0].locked }.map(dayName).joined(separator: ", ")
+                say("Pick a day that has hours", have.isEmpty ? "PSOhub has locked every day of \(l.task) that has hours, so nothing can be deleted."
+                    : "Tap the days to delete, then Delete the chosen days from PSOhub. \(l.task) has hours in PSOhub on \(have).")
+                return
+            }
+            if !l.canDelete {
+                say("This line can't be deleted", "PSOhub doesn't offer to delete \(l.task), so the app leaves it as it is.")
+                return
+            }
+            let unsaved = edits.keys.filter { $0.row == l.row }.count
+            var text = "\(l.task)\n\(cur.projectOf(l))\n\nIt has no hours in PSOhub this week, so the whole line is deleted."
+            if unsaved > 0 { text += " The \(plural(unsaved, "change", "changes")) waiting on this phone for it go too." }
+            text += "\n\nThis can't be undone from the app. Nothing is submitted for approval."
+            confirm("Delete this line from PSOhub?", text, "Delete", destructive: true) { [weak self] in
+                Task { await self?.deleteLine(l) }
+            }
+            return
         }
+        let names = target.map(dayName).joined(separator: ", ")
+        let hrs = target.reduce(0.0) { $0 + l.days[$1].hours }
+        let others = l.days.indices.filter { !target.contains($0) && l.days[$0].hours > 0 }
+        var text = "\(l.task)\n\(cur.projectOf(l))\n\nDeletes its \(shortHours(hrs)) h on \(names) in PSOhub."
+        if others.isEmpty { text += " The line stays on the week with no hours." }
+        else { text += " " + others.map { "\(dayName($0)) (\(shortHours(l.days[$0].hours)) h)" }.joined(separator: ", ") + (others.count == 1 ? " stays as it is." : " stay as they are.") }
+        let unsaved = edits.keys.filter { $0.row == l.row && target.contains($0.day) }.count
+        if unsaved > 0 { text += " The \(plural(unsaved, "change", "changes")) waiting on this phone for those days go too." }
+        text += "\n\nThis can't be undone from the app. Nothing is submitted for approval."
+        let title = target.count == 1 ? "Delete \(dayName(target[0])) from this line?" : "Delete \(target.count) days from this line?"
+        confirm(title, text, "Delete", destructive: true) { [weak self] in
+            Task { await self?.deleteDays(l, target) }
+        }
+    }
+
+    /// A line's number, like 999.005, when its task starts with one.
+    func codeOf(_ l: Line) -> String {
+        let first = l.task.trimmingCharacters(in: .whitespaces).split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
+        return first.first?.isNumber == true ? first : ""
+    }
+
+    /// Deletes line `l`'s entries on `days` in PSOhub's calendar, then forgets them on the phone.
+    func deleteDays(_ l: Line, _ days: [Int]) async {
+        guard let cur = state, let mon = cur.weekMonday else { return }
+        func dayName(_ d: Int) -> String { d < cur.dayLabels.count ? cur.dayLabels[d] : "day \(d + 1)" }
+        let project = cur.projectOf(l)
+        let items: [[String: Any]] = days.map { ["row": l.row, "day": $0, "code": codeOf(l), "project": project, "hours": l.days[$0].hours] }
+        let expect = cur.lines.filter { $0.row >= 0 }.reduce(0) { n, ln in n + ln.days.filter { $0.hours > 0 }.count }
+        let names = days.map(dayName).joined(separator: ", ")
+        let twins = cur.lines.filter { $0.row >= 0 && cur.projectOf($0) == project && $0.task == l.task }.count
+        guard let res = await runJob("removeDays", ["monday": mon, "items": items, "expect": expect],
+                                     timeout: 45 + 20 * Double(days.count), title: "Deleting \(String(l.task.prefix(30))) on \(names) in PSOhub…") else { return }
+        switch res {
+        case .failure(let e):
+            await refresh()
+            say("Nothing was deleted", "PSOhub didn't delete \(l.task) on \(names): \(e.message)")
+        case .success(let r):
+            var ok: [Int] = []
+            var bad: [String] = []
+            for o in (r["done"] as? [[String: Any]]) ?? [] {
+                let d = (o["day"] as? Int) ?? (o["day"] as? NSNumber)?.intValue ?? -1
+                if (o["ok"] as? Bool) ?? false { ok.append(d) } else { bad.append("\(dayName(d)) (\((o["why"] as? String) ?? ""))") }
+            }
+            forgetDays(cur, l, ok, twins)
+            await refresh()
+            if bad.isEmpty { toast("Deleted \(l.task) on \(names) from PSOhub.") }
+            else {
+                say(ok.isEmpty ? "Nothing was deleted" : "Some days weren't deleted",
+                    "PSOhub didn't delete \(l.task) on: \(bad.joined(separator: "; "))" + (ok.isEmpty ? "" : "\n\nDeleted: \(ok.map(dayName).joined(separator: ", "))."))
+            }
+        }
+    }
+
+    /// After PSOhub deleted line `l`'s entries on `days`, drops what the phone kept for them.
+    func forgetDays(_ cur: PageState, _ l: Line, _ days: [Int], _ twins: Int) {
+        guard let mon = cur.weekMonday else { return }
+        let project = cur.projectOf(l)
+        for d in days {
+            if twins <= 1 { timeLog.put(mon, project, l.task, d, nil); descLog.forget(mon, project, l.task, d) }
+            for e in meetingsOn(cur, l, d) { meetLog.remove(mon, e.key); meetings.forget(mon, e.key) }
+            edits[CellKey(row: l.row, day: d)] = nil
+        }
+        drafts.save(mon, pending, draftEntries(cur))
+        reloadDrafts = true
     }
 
     func deleteLine(_ l: Line) async {
@@ -1513,12 +1594,19 @@ final class AppModel: ObservableObject {
         setHours(l, d, before + add)
         for e in list { meetLog.put(week, e) }
         timeLog.put(week, s.projectOf(l), l.task, d, list.count == 1 && before == 0 ? Times(start: list[0].start, end: list[0].end) : nil)
-        if descOf(s, l, d).trimmingCharacters(in: .whitespaces).isEmpty {
+        // The description names the meetings and says they came from the Outlook calendar.
+        let now = descOf(s, l, d).trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = now
+        if now.isEmpty {
             var seenT = Set<String>()
-            let titles = meetingsOn(s, l, d).map { $0.title.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && seenT.insert($0).inserted }.joined(separator: "; ")
-            if !titles.isEmpty { putDesc(s, s.projectOf(l), l, [d], String(titles.prefix(500))) }
+            text = String(meetingsOn(s, l, d).map { $0.title.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && seenT.insert($0).inserted }.joined(separator: "; ").prefix(500 - AppModel.outlookNote.count - 1))
         }
+        let withNote: String
+        if text.range(of: AppModel.outlookNote, options: .caseInsensitive) != nil { withNote = text }
+        else if text.isEmpty { withNote = AppModel.outlookNote }
+        else { withNote = text + "\n" + AppModel.outlookNote }
+        if withNote != now { putDesc(s, s.projectOf(l), l, [d], withNote) }
     }
 
     /// Puts each chosen meeting on the week at its own day, start and end. One with a line adds its hours
