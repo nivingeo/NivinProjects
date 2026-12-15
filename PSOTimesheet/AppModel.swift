@@ -1114,9 +1114,18 @@ final class AppModel: ObservableObject {
         func squash(_ x: String) -> String {
             x.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
         }
+        // Absence and holiday entries have no project: the calendar shows only "Absence" or "Holiday".
+        func leaveKind(_ x: String) -> String {
+            let t = squash(x)
+            if t.range(of: "\\bholiday", options: .regularExpression) != nil { return "holiday" }
+            if t.range(of: "\\b(absence|absent|leave|sick|vacation)\\b", options: .regularExpression) != nil { return "absence" }
+            return ""
+        }
         func fits(_ title: String, _ e: [String: Any]) -> Bool {
             let a = squash(title), b = squash(e.str("project")), c = squash(e.str("customer") + " " + e.str("project"))
-            return a.isEmpty || (!b.isEmpty && (a == b || a.contains(b) || b.contains(a) || c.contains(a)))
+            if a.isEmpty { return true }
+            if b.isEmpty { let k = leaveKind(title); return !k.isEmpty && k == leaveKind(e.str("customer")) }
+            return a == b || a.contains(b) || b.contains(a) || c.contains(a)
         }
         let lines = s.lines.filter { $0.row >= 0 }
         for d in Set(pool.map { $0.int("day") }).sorted() {

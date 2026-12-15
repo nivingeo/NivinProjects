@@ -74,7 +74,7 @@
       }
     } catch (e) {}
   }
-  if (window.__pso && window.__pso.v === 10) return;
+  if (window.__pso && window.__pso.v === 11) return;
 
   var T = function (s) { return (s || '').replace(/\s+/g, ' ').trim(); };
   var MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
@@ -1086,10 +1086,18 @@
   function plainEntry(e) { return { day: e.day, start: e.start, end: e.end, hours: e.hours, customer: e.customer, project: e.project, task: e.task }; }
   function squash(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }
   /* The project heading from the List view and a calendar entry's project name agree. */
+  /* Absence and holiday lines have no customer or project. The List heads them "Absence" or
+     "Public holiday"; the calendar draws "08:00 AM – 04:00 PM Absence | 8.00 hours" or
+     "... Holiday | 8.00 hours" (live PSOhub, 15 Dec 2026), so the kind is all there is to match. */
+  function leaveKind(s) {
+    s = squash(s);
+    return /\bholiday/.test(s) ? 'holiday' : /\b(absence|absent|leave|sick|vacation)\b/.test(s) ? 'absence' : '';
+  }
   function sameProject(title, e) {
     var a = squash(title), b = squash(e.project), c = squash(e.customer + ' ' + e.project);
     if (!a) return true;
-    return !!b && (a === b || a.indexOf(b) >= 0 || b.indexOf(a) >= 0 || c.indexOf(a) >= 0);
+    if (!b) { var k = leaveKind(title); return !!k && k === leaveKind(e.customer); }
+    return a === b || a.indexOf(b) >= 0 || b.indexOf(a) >= 0 || c.indexOf(a) >= 0;
   }
   /* The open box is the one of calendar entry [e]: its project shows in the box. The box lists
      Customer, Project and Line ID each under its own label, so the List heading "Customer - Project"
@@ -1564,7 +1572,7 @@
   }
 
   window.__pso = {
-    v: 10,
+    v: 11,
     state: function () { return JSON.stringify(readState()); },
     stopJob: function () { if (!job.done) job.stop = true; return 'ok'; },
 
