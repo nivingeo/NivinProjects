@@ -150,6 +150,7 @@ struct WeekBody: View {
                         }
                         ForEach(shown) { l in EntryRow(s: s, line: l, day: day) }
                         UnassignedMeetings(s: s, day: day)
+                        ReuseCard(s: s, day: day)
                         if !others.isEmpty {
                             if model.showAll || shown.isEmpty {
                                 ForEach(others) { l in EntryRow(s: s, line: l, day: day) }
@@ -239,6 +240,62 @@ struct WeekBody: View {
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 14).fill(Theme.editFill))
         .padding(.horizontal, 16)
+    }
+}
+
+/// "Reuse an entry from this week": each entry with a Copy button that puts it on the chosen day.
+struct ReuseCard: View {
+    @EnvironmentObject var model: AppModel
+    let s: PageState
+    let day: Int
+
+    var body: some View {
+        let all = model.reusable(s, day)
+        if !all.isEmpty {
+            let shown = model.showAllReuse || all.count <= 3 ? all : Array(all.prefix(3))
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Reuse an entry from this week").font(.headline).foregroundStyle(Theme.ink)
+                Text("Tap Copy to put the same line, hours, start and end time and description on \(dayName).")
+                    .font(.footnote).foregroundStyle(Theme.muted)
+                ForEach(shown) { r in
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(s.projectOf(r.line)).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text(r.line.task).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink).lineLimit(2)
+                            Text(when(r)).font(.footnote.weight(.semibold)).foregroundStyle(Theme.green)
+                            if !r.desc.isEmpty {
+                                Text("✎ \(r.desc)").font(.footnote).foregroundStyle(Theme.ink).lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Button("Copy") { model.copyEntry(s, r, day) }
+                            .buttonStyle(.borderedProminent).tint(Theme.teal)
+                    }
+                }
+                if all.count > 3 {
+                    Button(model.showAllReuse ? "Show fewer" : "Show all \(all.count) entries") { model.showAllReuse.toggle() }
+                        .font(.subheadline.weight(.semibold)).tint(Theme.teal).frame(maxWidth: .infinity)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(Color.white))
+        }
+    }
+
+    var dayName: String {
+        guard let mon = s.mondayDate else { return day < s.dayLabels.count ? s.dayLabels[day] : "this day" }
+        return DateUtil.format(DateUtil.addDays(mon, day), "EEEE d MMMM")
+    }
+
+    func when(_ r: AppModel.Reuse) -> String {
+        let from = r.days.map { $0 < s.dayLabels.count ? s.dayLabels[$0] : "day \($0 + 1)" }.joined(separator: ", ")
+        var text = "\(from) · \(shortHours(r.hours)) h"
+        if let t = r.times {
+            text += " · \(DateUtil.clock(t.start)) to \(DateUtil.clock(t.end))"
+            if t.breakMin > 0 { text += ", \(t.breakMin) min break" }
+        }
+        return text
     }
 }
 

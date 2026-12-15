@@ -90,6 +90,8 @@ final class AppModel: ObservableObject {
     @Published var pending: [PendingLine] = []
     @Published var selectedDay = 0
     @Published var showAll = false
+    /// The day view shows every entry of the week that can be copied, not only the first few.
+    @Published var showAllReuse = false
     @Published var mode: ViewMode = .week
     @Published var month = DateUtil.startOfDay(Date())
     @Published var sheet: Sheet?
@@ -451,6 +453,56 @@ final class AppModel: ObservableObject {
             }
         }
         render(state ?? s)
+    }
+
+    /// An entry already on this week that can be copied onto another day: a line's hours, times and description on [days].
+    struct Reuse: Identifiable {
+        let line: Line
+        var days: [Int]
+        let hours: Double
+        let times: Times?
+        let desc: String
+        let id: String
+    }
+
+    /// The week's entries that can be copied onto day [d]: lines with hours on another day, and none yet on [d],
+    /// whose box on [d] isn't locked. Days of one line with the same hours, times and description show once.
+    func reusable(_ s: PageState, _ d: Int) -> [Reuse] {
+        var out: [Reuse] = []
+        for l in s.lines {
+            guard d < l.days.count, !l.days[d].locked, cellHours(l, d) <= 0 else { continue }
+            for src in l.days.indices where src != d {
+                let h = cellHours(l, src)
+                guard h > 0 else { continue }
+                let t = timesOf(s, l, src)
+                let desc = reuseDesc(descOf(s, l, src))
+                let key = "\(l.row)|\(l.task)|\(h)|\(t?.start ?? -1)|\(t?.end ?? -1)|\(t?.breakMin ?? -1)|\(desc)"
+                if let i = out.firstIndex(where: { $0.id == key }) { out[i].days.append(src) }
+                else { out.append(Reuse(line: l, days: [src], hours: h, times: t, desc: desc, id: key)) }
+            }
+        }
+        return out
+    }
+
+    /// A description to copy: the same words, without the note that a meeting came from Outlook.
+    func reuseDesc(_ text: String) -> String {
+        text.components(separatedBy: "\n")
+            .filter { $0.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(AppModel.outlookNote) != .orderedSame }
+            .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Puts entry [r] on day [d] on this phone: same line, hours, times and description. PSOhub gets it at Save.
+    func copyEntry(_ s: PageState, _ r: Reuse, _ d: Int) {
+        guard let l = s.lines.first(where: { $0.row == r.line.row && $0.task == r.line.task }) else { return }
+        let name = d < s.dayLabels.count ? s.dayLabels[d] : "that day"
+        let total = dayHours(s, d) + r.hours
+        if total > 24 {
+            alert = AppAlert(title: "That's more than 24 hours", message: "\(name) would have \(shortHours(total)) h with this entry, so it wasn't copied.", actions: [.init(label: "OK", run: {})])
+            return
+        }
+        if !r.desc.isEmpty { putDesc(s, s.projectOf(l), l, [d], r.desc) }
+        applyHours(s, l, [d], r.hours, r.times)
+        toast("\(l.task) copied to \(name). Tap Save to send it to PSOhub.")
     }
 
     /// The saved times of an entry, while they still match its hours.
