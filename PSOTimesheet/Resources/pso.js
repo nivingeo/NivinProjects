@@ -74,7 +74,7 @@
       }
     } catch (e) {}
   }
-  if (window.__pso && window.__pso.v === 11) return;
+  if (window.__pso && window.__pso.v === 12) return;
 
   var T = function (s) { return (s || '').replace(/\s+/g, ' ').trim(); };
   var MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
@@ -1225,8 +1225,32 @@
     await waitUntil(function () { return listOn() && (rows().length > 0 || byText('div,span,p', /^No lines yet$/).length > 0); }, 12000);
     await settleNet(3000);
   }
-  /* Opens the entry of line [it] on its day, sets its start and end, and saves only that box. */
-  async function setOneTime(it, ymd) {
+  /* The Description box in PSOhub's "Edit registration" box: a text field named or labelled Description. */
+  function boxDesc(d) {
+    if (!d) return null;
+    var fields = Array.prototype.slice.call(d.querySelectorAll('textarea,input,[contenteditable=true]')).filter(function (x) {
+      return x.type !== 'hidden' && x.getAttribute('role') !== 'combobox' && !/y{4}/i.test(x.getAttribute('placeholder') || '');
+    });
+    var name = function (x) { return (x.getAttribute('aria-label') || '') + ' ' + (x.getAttribute('name') || '') + ' ' + (x.id || '') + ' ' + (x.getAttribute('placeholder') || ''); };
+    var hit = fields.filter(function (x) { return /description/i.test(name(x)); })[0];
+    if (hit) return hit;
+    /* Else the field right after a "Description" heading. */
+    var heads = byText('div,label,span,p,h5,h6', /^Description$/i).filter(function (h) { return d.contains(h); });
+    for (var i = 0; i < heads.length; i++) {
+      var after = fields.filter(function (x) { return heads[i].compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING; })[0];
+      if (after && !/note/i.test(name(after))) return after;
+    }
+    return fields.filter(function (x) { return x.tagName === 'TEXTAREA' && !/note/i.test(name(x)); })[0] || null;
+  }
+  function fieldText(x) { return x ? T(x.isContentEditable ? textOf(x) : x.value) : ''; }
+  function setField(x, v) {
+    x.focus();
+    if (x.isContentEditable) { x.textContent = v; x.dispatchEvent(new Event('input', { bubbles: true })); }
+    else setNative(x, v);
+    x.blur(); x.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+  }
+  /* Opens the "Edit registration" box of line [it]'s entry on its day, and makes sure it's the right one. */
+  async function openEntry(it) {
     var tries = calEntries().filter(function (e) { return e.day === it.day; });
     var exact = tries.filter(function (e) { return sameProject(it.project, e) && Math.abs(e.hours - it.hours) < 0.01; });
     var near = tries.filter(function (e) { return exact.indexOf(e) < 0 && sameProject(it.project, e); });
@@ -1237,9 +1261,6 @@
       order = exact;
     }
     if (!order.length) throw new Error('PSOhub\'s calendar shows no entry for it on that day');
-    var want = it.start, wantEnd = it.start + Math.round(it.hours * 60);
-    if (wantEnd > 24 * 60) throw new Error('it would run past midnight');
-    if (!it.code && order[0].start === want && order[0].end === wantEnd) return { start: want, end: wantEnd, same: true };
     for (var i = 0; i < order.length && i < 8; i++) {
       if (job.stop) throw new Error('Stopped');
       /* Find it again, as the same one of any look-alikes: the calendar redraws itself. */
@@ -1255,10 +1276,47 @@
         if (!right) { await closeEntryBox(); continue; }
       }
       if (!boxFits(entryBox() || d, again)) { await closeEntryBox(); continue; }
-      var f = stampInputs(d);
-      var hint = f.from.getAttribute('placeholder') || '';
-      if (readStamp(f.from.value) === want && readStamp(f.to.value) === wantEnd) { await closeEntryBox(); return { start: want, end: wantEnd, same: true }; }
-      if (f.from.disabled || f.from.readOnly || f.to.disabled || f.to.readOnly) { await closeEntryBox(); throw new Error('PSOhub won\'t let its times change (approved or locked)'); }
+      await sleep(300);
+      return entryBox() || d;
+    }
+    throw new Error('PSOhub\'s calendar shows no entry for that line on that day');
+  }
+  /* Opens the entry of line [it] on its day, sets its start and end (when [it].start is given) and its
+     description (when [it].desc is given), and saves only that box. The box holds the description too, so
+     saving it with an old description would put the old one back: the new one is always written in first. */
+  async function setOneTime(it, ymd) {
+    var hasDesc = typeof it.desc === 'string';
+    var hasTime = typeof it.start === 'number' && it.start >= 0;
+    var want = hasTime ? it.start : -1, wantEnd = hasTime ? it.start + Math.round(it.hours * 60) : -1;
+    if (hasTime && wantEnd > 24 * 60) throw new Error('it would run past midnight');
+    if (!it.code && !hasDesc && hasTime) {
+      var same = calEntries().filter(function (e) { return e.day === it.day && sameProject(it.project, e) && Math.abs(e.hours - it.hours) < 0.01; });
+      if (same.length === 1 && same[0].start === want && same[0].end === wantEnd) return { start: want, end: wantEnd, same: true };
+    }
+    var d = await openEntry(it);
+    var f = stampInputs(d);
+    var hint = f.from.getAttribute('placeholder') || '';
+    var timeSame = !hasTime || (readStamp(f.from.value) === want && readStamp(f.to.value) === wantEnd);
+    var df = boxDesc(d);
+    var descSame = !hasDesc || (df && fieldText(df) === T(it.desc));
+    if (hasDesc && !df) {
+      if (timeSame) { await closeEntryBox(); throw new Error('PSOhub\'s edit box has no Description field'); }
+    }
+    if (timeSame && descSame) {
+      var s0 = readStamp(f.from.value), e0 = readStamp(f.to.value);
+      await closeEntryBox();
+      return { start: s0, end: e0, same: true, desc: df ? fieldText(df) : null };
+    }
+    if (!timeSame && (f.from.disabled || f.from.readOnly || f.to.disabled || f.to.readOnly)) { await closeEntryBox(); throw new Error('PSOhub won\'t let its times change (approved or locked)'); }
+    if (hasDesc && df && !descSame && (df.disabled || df.readOnly)) { await closeEntryBox(); throw new Error('PSOhub won\'t let its description change (approved or locked)'); }
+    if (hasDesc && df && !descSame) {
+      job.step = 'Writing the description';
+      setField(df, it.desc);
+      await sleep(250);
+      var took = await waitUntil(function () { var x = boxDesc(entryBox() || d); return x && fieldText(x) === T(it.desc); }, 2000);
+      if (!took) { await closeEntryBox(); throw new Error('PSOhub\'s edit box didn\'t take the description'); }
+    }
+    if (!timeSame) {
       job.step = 'Setting ' + pad2(Math.floor(want / 60)) + ':' + pad2(want % 60) + ' to ' + pad2(Math.floor(wantEnd / 60)) + ':' + pad2(wantEnd % 60);
       var a = stamp(hint, ymd, want), b = stamp(hint, ymd, wantEnd);
       f.from.focus(); setNative(f.from, a); f.from.blur(); f.from.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
@@ -1266,8 +1324,6 @@
       f = stampInputs(entryBox() || d);
       f.to.focus(); setNative(f.to, b); f.to.blur(); f.to.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
       await sleep(350);
-      var box = entryBox();
-      f = box ? stampInputs(box) : f;
       var good = await waitUntil(function () {
         var g = stampInputs(entryBox() || d);
         return readStamp(g.from.value) === want && readStamp(g.to.value) === wantEnd &&
@@ -1278,16 +1334,47 @@
         await closeEntryBox();
         throw new Error('PSOhub didn\'t take the times (it shows ' + (g2.from && g2.from.value) + ' to ' + (g2.to && g2.to.value) + ')');
       }
-      var save = within(entryBox() || d, 'button', /^Save$/)[0];
-      if (!save || buttonOff(save)) { await closeEntryBox(); throw new Error('PSOhub\'s edit box has no Save button for it'); }
-      clickEl(save);
-      var shut = await waitUntil(function () { return !entryBox(); }, 8000);
-      if (!shut) { await closeEntryBox(); throw new Error('PSOhub kept its edit box open'); }
-      await settleNet(3000);
-      await waitUntil(function () { return calEntries().some(function (e) { return e.day === it.day && e.start === want; }); }, 5000);
-      return { start: want, end: wantEnd, same: false };
     }
-    throw new Error('PSOhub\'s calendar shows no entry for that line on that day');
+    /* What the box will save: the times as they stand now. */
+    var fin = stampInputs(entryBox() || d);
+    var gotStart = readStamp(fin.from.value), gotEnd = readStamp(fin.to.value);
+    var save = within(entryBox() || d, 'button', /^Save$/)[0];
+    if (!save || buttonOff(save)) { await closeEntryBox(); throw new Error('PSOhub\'s edit box has no Save button for it'); }
+    clickEl(save);
+    var shut = await waitUntil(function () { return !entryBox(); }, 8000);
+    if (!shut) { await closeEntryBox(); throw new Error('PSOhub kept its edit box open'); }
+    await settleNet(3000);
+    if (!timeSame) await waitUntil(function () { return calEntries().some(function (e) { return e.day === it.day && e.start === want; }); }, 5000);
+    return { start: gotStart, end: gotEnd, same: false, desc: hasDesc ? T(it.desc) : null };
+  }
+
+  function descDialog() { return dialogs().filter(function (d) { return /Edit description/i.test(textOf(d)); })[0] || null; }
+  /* Opens PSOhub's "Edit description" box of a line's day in the week grid; checks it's that line. */
+  async function openDescDialog(row, day) {
+    var r = rows()[row];
+    if (!r) throw new Error('That line is no longer on the week');
+    var cell = dayCells(r)[day];
+    if (!cell) throw new Error('That day is not on the line');
+    job.step = 'Opening the description';
+    try { cell.scrollIntoView({ block: 'center' }); } catch (e) {}
+    [cell, cell.querySelector('input')].forEach(function (el) {
+      if (!el) return;
+      ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove'].forEach(function (t) {
+        el.dispatchEvent(new MouseEvent(t, { bubbles: t.indexOf('enter') < 0, cancelable: true, view: window }));
+      });
+    });
+    var b = await waitUntil(function () { return descButton(cell); }, 3000);
+    if (!b) throw new Error('PSOhub shows no description button on that day');
+    clickEl(b);
+    var dlg = await waitUntil(descDialog, 6000);
+    if (!dlg) throw new Error('PSOhub\'s description box didn\'t open');
+    function close() { var c = within(dlg, 'button', /^Cancel$/)[0]; if (c) clickEl(c); }
+    var code = T(textOf(cellsOf(r)[0] || r)).split(' ')[0];
+    if (/^\d/.test(code) && textOf(dlg).indexOf(code) < 0) { close(); throw new Error('PSOhub opened the description of another line'); }
+    var areas = Array.prototype.slice.call(dlg.querySelectorAll('textarea'));
+    var ta = areas.filter(function (t) { return /description/i.test((t.getAttribute('aria-label') || '') + ' ' + (t.id || '') + ' ' + (t.name || '')); })[0] || areas[0];
+    if (!ta) { close(); throw new Error('PSOhub\'s description box has no text field'); }
+    return { dlg: dlg, ta: ta, close: close };
   }
 
   /* Jobs run in the page; the app checks jobStatus() until done. */
@@ -1443,46 +1530,64 @@
     },
     /* {row, day, text}: writes a day's description through PSOhub's own Edit description box. */
     describe: async function (a) {
-      var r = rows()[a.row];
-      if (!r) throw new Error('That line is no longer on the week');
-      var cell = dayCells(r)[a.day];
-      if (!cell) throw new Error('That day is not on the line');
-      function descDialog() { return dialogs().filter(function (d) { return /Edit description/i.test(textOf(d)); })[0] || null; }
-      job.step = 'Opening the description';
-      try { cell.scrollIntoView({ block: 'center' }); } catch (e) {}
-      [cell, cell.querySelector('input')].forEach(function (el) {
-        if (!el) return;
-        ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove'].forEach(function (t) {
-          el.dispatchEvent(new MouseEvent(t, { bubbles: t.indexOf('enter') < 0, cancelable: true, view: window }));
-        });
-      });
-      var b = await waitUntil(function () { return descButton(cell); }, 3000);
-      if (!b) throw new Error('PSOhub shows no description button on that day');
-      clickEl(b);
-      var dlg = await waitUntil(descDialog, 6000);
-      if (!dlg) throw new Error('PSOhub\'s description box didn\'t open');
-      var code = T(textOf(cellsOf(r)[0] || r)).split(' ')[0];
-      if (/^\d/.test(code) && textOf(dlg).indexOf(code) < 0) {
-        var c0 = within(dlg, 'button', /^Cancel$/)[0]; if (c0) clickEl(c0);
-        throw new Error('PSOhub opened the description of another line');
-      }
-      var areas = Array.prototype.slice.call(dlg.querySelectorAll('textarea'));
-      var ta = areas.filter(function (t) { return /description/i.test((t.getAttribute('aria-label') || '') + ' ' + (t.id || '') + ' ' + (t.name || '')); })[0] || areas[0];
-      function close() { var c = within(dlg, 'button', /^Cancel$/)[0]; if (c) clickEl(c); }
-      if (!ta) { close(); throw new Error('PSOhub\'s description box has no text field'); }
+      var o = await openDescDialog(a.row, a.day);
       job.step = 'Writing the description';
-      ta.focus();
-      setNative(ta, a.text || '');
+      o.ta.focus();
+      setNative(o.ta, a.text || '');
       await sleep(150);
-      var save = within(dlg, 'button', /^Save$/)[0];
-      if (!save) { close(); throw new Error('PSOhub\'s description box has no Save button'); }
+      var save = within(o.dlg, 'button', /^Save$/)[0];
+      if (!save) { o.close(); throw new Error('PSOhub\'s description box has no Save button'); }
       clickEl(save);
       var gone = await waitUntil(function () { return !descDialog(); }, 8000);
-      if (!gone) { close(); throw new Error('PSOhub didn\'t take the description'); }
+      if (!gone) { o.close(); throw new Error('PSOhub didn\'t take the description'); }
       await settleNet(2500);
       return { ok: true };
-    }    ,
-    /* {monday, items: [{row, day, code, project, hours, start}], days, expect}: sets each entry's start and end
+    },
+    /* {monday, items: [{row, day, code, project, hours}], days, expect}: reads back what PSOhub holds as each
+       entry's description, both in the week's Edit description box and in the calendar's Edit registration box.
+       Nothing is saved: every box is closed with Cancel. */
+    readDescs: async function (a) {
+      var items = a.items || [];
+      var out = items.map(function (it) { return { row: it.row, day: it.day, grid: null, cal: null }; });
+      await showList();
+      for (var i = 0; i < items.length; i++) {
+        if (job.stop) break;
+        job.step = 'Checking description ' + (i + 1) + ' of ' + items.length;
+        try {
+          var o = await openDescDialog(items[i].row, items[i].day);
+          out[i].grid = T(o.ta.value);
+          o.close();
+          await waitUntil(function () { return !descDialog(); }, 5000);
+          await sleep(300);
+        } catch (e) { out[i].gridWhy = (e && e.message) || String(e); var dd = descDialog(); if (dd) { var c = within(dd, 'button', /^Cancel$/)[0]; if (c) clickEl(c); } }
+      }
+      var weekend = items.some(function (x) { return x.day >= 5; });
+      var label = weekLabel();
+      try {
+        await showCalendar(weekend);
+        if (label && weekLabel() && weekLabel() !== label) throw new Error('PSOhub\'s calendar opened another week');
+        await waitUntil(function () { return calEntries().length >= (a.expect || 0); }, 6000);
+        for (var j = 0; j < items.length; j++) {
+          if (job.stop) break;
+          job.step = 'Checking the calendar, ' + (j + 1) + ' of ' + items.length;
+          try {
+            var d = await openEntry(items[j]);
+            var df = boxDesc(d);
+            if (df) out[j].cal = fieldText(df); else out[j].calWhy = 'PSOhub\'s edit box has no Description field';
+          } catch (e) { out[j].calWhy = (e && e.message) || String(e); }
+          await closeEntryBox();
+        }
+      } catch (e) {
+        out.forEach(function (x) { if (x.cal === null && !x.calWhy) x.calWhy = (e && e.message) || String(e); });
+      } finally {
+        await closeEntryBox();
+        job.step = 'Back to the week';
+        await showList();
+      }
+      return { read: out, stopped: !!job.stop };
+    },
+    /* {monday, items: [{row, day, code, project, hours, start?, desc?}], days, expect}: sets each entry's start and end
+       and description
        in PSOhub's Calendar view, then reads every entry's times back. Only those boxes are saved. */
     times: async function (a) {
       var items = a.items || [];
@@ -1505,7 +1610,7 @@
           job.step = 'Times ' + (i + 1) + ' of ' + items.length;
           try {
             var r = await setOneTime(it, ymd);
-            set.push({ row: it.row, day: it.day, ok: true, start: r.start, end: r.end, same: !!r.same });
+            set.push({ row: it.row, day: it.day, ok: true, start: r.start, end: r.end, same: !!r.same, desc: r.desc });
           } catch (e) {
             await closeEntryBox();
             if (job.stop) break;

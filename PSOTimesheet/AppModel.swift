@@ -914,7 +914,7 @@ final class AppModel: ObservableObject {
             for l in lines { msg += "• " + [l.title, l.isDirect ? "" : l.lineId].filter { !$0.isEmpty }.joined(separator: ", ") + "\n" }
         }
         if count > 0 { msg += (lines.isEmpty ? "" : "\n") + "Saves \(count) \(plural(count, "entry", "entries")) for \(scope).\n" }
-        if descN > 0 { msg += "Sends \(descN) \(plural(descN, "description", "descriptions")) through PSOhub's Edit description box.\n" }
+        if descN > 0 { msg += "Sends \(descN) \(plural(descN, "description", "descriptions")), then reads \(descN == 1 ? "it" : "them") back to check PSOhub kept \(descN == 1 ? "it" : "them").\n" }
         if timeN > 0 { msg += "Sets the start and end time of \(timeN) \(plural(timeN, "entry", "entries")) in PSOhub's calendar.\n" }
         msg += "\nNothing is submitted for approval."
         let ids = lines.map { $0.id }
@@ -994,26 +994,36 @@ final class AppModel: ObservableObject {
     }
 
     /// Sends the descriptions changed on the phone, one at a time, through PSOhub's Edit description box,
-    /// then sets the start and end times in PSOhub's calendar and reads them back.
+    /// then again through the calendar's Edit registration box (which also holds the description, and would put
+    /// the old one back when the time is saved) while setting the start and end times, and then reads them back.
+    /// Only a description PSOhub shows is marked as saved.
     private func saveDescs(_ days: Set<Int>, _ failed: inout [String], linesOnly: Bool) async {
         var sent = 0
         var work: [(Line, Int)] = []
+        var texts: [CellKey: String] = [:]
+        var gridWhy: [CellKey: String] = [:]
+        var calWhy: [CellKey: String] = [:]
         if let s = state, let mon = s.weekMonday {
             work = dirtyDescs(s, days: days).filter { $0.0.row >= 0 }
             for (i, (l, d)) in work.enumerated() {
-                let project = s.projectOf(l)
-                let text = descLog.get(mon, project, l.task, d) ?? ""
+                let key = CellKey(row: l.row, day: d)
+                let text = descLog.get(mon, s.projectOf(l), l.task, d) ?? ""
+                texts[key] = text
                 let title = work.count > 1 ? "Saving description \(i + 1) of \(work.count)…" : "Saving the description…"
                 let res = await runJob("describe", ["row": l.row, "day": d, "text": text], timeout: 45, title: title)
                 switch res {
-                case .success?: descLog.sent(mon, project, l.task, d); sent += 1
-                case .failure(let e)?: failed.append("Description, \(describe(s, CellKey(row: l.row, day: d))) (\(e.message))")
-                case nil: failed.append("Description, \(describe(s, CellKey(row: l.row, day: d))) (busy)")
+                case .success?: break
+                case .failure(let e)?: gridWhy[key] = e.message
+                case nil: gridWhy[key] = "busy"
                 }
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
-        sent += await syncTimes(days, &failed, ran: !work.isEmpty || !linesOnly)
+        sent += await syncTimes(days, &failed, ran: !work.isEmpty || !linesOnly, descs: texts, descWhy: &calWhy)
+        if !work.isEmpty {
+            await checkDescs(work, texts, gridWhy, calWhy, &failed)
+            sent += work.count
+        }
         if sent > 0 || linesOnly { reloadDrafts = true; await refresh() }
         if failed.isEmpty {
             let left = unsavedCount
@@ -1023,6 +1033,68 @@ final class AppModel: ObservableObject {
         } else {
             say("Some changes didn't save", failed.joined(separator: "\n") +
                 "\n\nThey're still on this phone. Tap Save to try again, or Open PSOhub to check them on PSOhub's own page.")
+        }
+    }
+
+    /// Reads back from PSOhub the descriptions just sent, after loading the week again from PSOhub (next week and
+    /// back), so what it shows is what PSOhub kept. A description PSOhub shows as sent is marked saved; any other
+    /// stays on the phone as unsaved, and `failed` says what PSOhub shows instead.
+    private func checkDescs(_ work: [(Line, Int)], _ texts: [CellKey: String], _ gridWhy: [CellKey: String],
+                            _ calWhy: [CellKey: String], _ failed: inout [String]) async {
+        guard let s0 = state, let mon = s0.weekMonday else { return }
+        let label0 = s0.weekLabel
+        screen = .busy("Loading the week again from PSOhub…")
+        var s = s0
+        if await bridge.week(1) == "ok" {
+            _ = await bridge.waitFor(20, until: { $0.gridReady && $0.weekLabel != label0 })
+            _ = await bridge.week(-1)
+            let (ns, ok) = await bridge.waitFor(25, until: { $0.gridReady && $0.weekLabel == label0 })
+            guard ok, let ns else {
+                failed.append("PSOhub didn't come back to the week of \(label0), so the descriptions weren't checked")
+                return
+            }
+            s = ns
+        } else {
+            let (ns, ok) = await bridge.waitFor(10, until: { $0.gridReady })
+            if ok, let ns { s = ns }
+        }
+        var items: [[String: Any]] = []
+        var lines: [Line] = []
+        let dayset = Set(work.map { $0.1 })
+        for (l0, d) in work {
+            let l = s.lines.first { $0.row >= 0 && $0.task == l0.task && s.projectOf($0) == s0.projectOf(l0) } ?? l0
+            lines.append(l)
+            items.append(["row": l.row, "day": d, "code": codeOf(l), "project": s.projectOf(l), "hours": cellHours(l, d)])
+        }
+        let expect = s.lines.filter { $0.row >= 0 }.reduce(0) { n, l in n + dayset.filter { cellHours(l, $0) > 0 }.count }
+        let args: [String: Any] = ["monday": mon, "items": items, "days": dayset.sorted(), "expect": expect]
+        let title = work.count > 1 ? "Checking the \(work.count) descriptions in PSOhub…" : "Checking the description in PSOhub…"
+        let res = await runJob("readDescs", args, timeout: 30 + 25 * Double(items.count), title: title)
+        var read: [[String: Any]] = []
+        var err: String? = nil
+        switch res {
+        case .success(let r)?: read = (r["read"] as? [[String: Any]]) ?? []
+        case .failure(let e)?: err = e.message
+        case nil: err = "busy"
+        }
+        for (i, (l0, d)) in work.enumerated() {
+            let key0 = CellKey(row: l0.row, day: d)
+            let want = texts[key0] ?? ""
+            let o: [String: Any]? = i < read.count ? read[i] : nil
+            let seen: [String?] = ["grid", "cal"].map { f in o?[f] as? String }
+            let label = describe(s, CellKey(row: lines[i].row, day: d))
+            switch DescCheck.kept(want, seen) {
+            case true?:
+                descLog.sent(mon, s0.projectOf(l0), l0.task, d)
+            case false?:
+                let old = DescCheck.other(want, seen)
+                let shown = old.isEmpty ? "no description" : "\u{201C}" + String(old.prefix(60)) + (old.count > 60 ? "…" : "") + "\u{201D}"
+                let why = gridWhy[key0] ?? calWhy[key0]
+                failed.append("Description, \(label): PSOhub still shows \(shown)" + (why.map { " (\($0))" } ?? ""))
+            case nil:
+                let why = err ?? [o?["gridWhy"] as? String, o?["calWhy"] as? String].compactMap { $0 }.first { !$0.isEmpty } ?? "no answer"
+                failed.append("Description, \(label): couldn't check it in PSOhub (\(why))")
+            }
         }
     }
 
@@ -1067,31 +1139,57 @@ final class AppModel: ObservableObject {
     /// `ran` says hours or descriptions went to PSOhub, which is worth a read even when no time changed.
     /// Returns 1 when PSOhub's page was used, so the week gets reloaded.
     private func syncTimes(_ days: Set<Int>, _ failed: inout [String], ran: Bool) async -> Int {
+        var none: [CellKey: String] = [:]
+        return await syncTimes(days, &failed, ran: ran, descs: [:], descWhy: &none)
+    }
+
+    /// The same, also writing `descs` into each entry's calendar box; `descWhy` gets why one didn't go in.
+    private func syncTimes(_ days: Set<Int>, _ failed: inout [String], ran: Bool,
+                           descs: [CellKey: String], descWhy: inout [CellKey: String]) async -> Int {
         guard let s = state, let mon = s.weekMonday else { return 0 }
         let work = timesDirty(s, days: days)
-        if work.isEmpty && !ran { return 0 }
+        if work.isEmpty && descs.isEmpty && !ran { return 0 }
         var items: [[String: Any]] = []
+        var timed = Set<CellKey>()
         for (l, d) in work {
             guard let w = wantedTimes(s, l, d) else { continue }
-            let first = l.task.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
-            let code = first.first?.isNumber == true ? first : ""
-            items.append(["row": l.row, "day": d, "code": code, "project": s.projectOf(l), "hours": cellHours(l, d), "start": w.start])
+            let key = CellKey(row: l.row, day: d)
+            var o: [String: Any] = ["row": l.row, "day": d, "code": codeOf(l), "project": s.projectOf(l), "hours": cellHours(l, d), "start": w.start]
+            if let t = descs[key] { o["desc"] = t }
+            items.append(o)
+            timed.insert(key)
         }
+        // Descriptions on entries whose time stays: the calendar's box gets the new description too.
+        for (k, text) in descs where !timed.contains(k) {
+            guard let l = s.lines.first(where: { $0.row == k.row }), cellHours(l, k.day) > 0 else { continue }
+            items.append(["row": l.row, "day": k.day, "code": codeOf(l), "project": s.projectOf(l), "hours": cellHours(l, k.day), "desc": text])
+        }
+        let timeN = timed.count
         let expect = s.lines.filter { $0.row >= 0 }.reduce(0) { n, l in n + days.filter { cellHours(l, $0) > 0 }.count }
         let args: [String: Any] = ["monday": mon, "items": items, "days": days.sorted(), "expect": expect]
-        let title = items.isEmpty ? "Reading PSOhub's times…"
-            : "Setting \(items.count) start and end \(plural(items.count, "time", "times")) in PSOhub…"
+        let title = timeN > 0 ? "Setting \(timeN) start and end \(plural(timeN, "time", "times")) in PSOhub…"
+            : !descs.isEmpty ? "Putting the \(plural(descs.count, "description", "descriptions")) in PSOhub's calendar…"
+            : "Reading PSOhub's times…"
         let res = await runJob("times", args, timeout: 45 + 15 * Double(items.count), title: title)
         switch res {
-        case .success(let r)?: applyPsoTimes(s, r, &failed)
-        case .failure(let e)?: if !items.isEmpty { failed.append("Start and end times (\(e.message))") }
-        case nil: if !items.isEmpty { failed.append("Start and end times (busy)") }
+        case .success(let r)?:
+            applyPsoTimes(s, r, &failed, timed: timed)
+            for o in (r["set"] as? [[String: Any]]) ?? [] {
+                let k = CellKey(row: o.int("row"), day: o.int("day"))
+                if descs[k] != nil, !o.bool("ok") { descWhy[k] = o.str("why") }
+            }
+        case .failure(let e)?:
+            if timeN > 0 { failed.append("Start and end times (\(e.message))") }
+            for k in descs.keys { descWhy[k] = e.message }
+        case nil:
+            if timeN > 0 { failed.append("Start and end times (busy)") }
+            for k in descs.keys { descWhy[k] = "busy" }
         }
         return 1
     }
 
     /// Keeps what PSOhub's calendar shows: the times it took, and every other entry's times where it's clear which line it is.
-    func applyPsoTimes(_ s: PageState, _ r: [String: Any], _ failed: inout [String]) {
+    func applyPsoTimes(_ s: PageState, _ r: [String: Any], _ failed: inout [String], timed: Set<CellKey>? = nil) {
         guard let mon = s.weekMonday else { return }
         func num(_ o: [String: Any], _ k: String) -> Double { (o[k] as? NSNumber)?.doubleValue ?? Double(o.str(k)) ?? 0 }
         var pool = (r["entries"] as? [[String: Any]]) ?? []
@@ -1106,7 +1204,7 @@ final class AppModel: ObservableObject {
                 timeLog.putPso(mon, p, l.task, d, t)
                 if timeLog.get(mon, p, l.task, d) == nil { timeLog.put(mon, p, l.task, d, t) }
                 if let i = pool.firstIndex(where: { $0.int("day") == d && $0.int("start") == t.start && $0.int("end") == t.end }) { pool.remove(at: i) }
-            } else {
+            } else if timed == nil || timed!.contains(CellKey(row: row, day: d)) {
                 failed.append("Start and end time, \(describe(s, CellKey(row: row, day: d))) (\(o.str("why")))")
             }
         }

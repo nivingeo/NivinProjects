@@ -460,3 +460,22 @@ enum Keychain {
         return String(data: d, encoding: .utf8)
     }
 }
+
+/// Whether PSOhub kept a description, from what its boxes showed when read back.
+enum DescCheck {
+    static func plain(_ t: String) -> String {
+        t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// True when every box read shows `want`; false when one shows something else; nil when none could be read.
+    static func kept(_ want: String, _ seen: [String?]) -> Bool? {
+        let got = seen.compactMap { $0 }.map(plain)
+        if got.isEmpty { return nil }
+        return got.allSatisfy { $0 == plain(want) }
+    }
+
+    /// What PSOhub shows instead of `want`, for the message.
+    static func other(_ want: String, _ seen: [String?]) -> String {
+        seen.compactMap { $0 }.map(plain).first { $0 != plain(want) } ?? ""
+    }
+}
