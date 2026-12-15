@@ -292,7 +292,7 @@ struct SettingsSheet: View {
                     }
                     Button("Try the reminder now") { Reminders.tryNow() }
                 } header: { Text("Daily reminders") } footer: {
-                    Text("A reminder comes only when today has no hours saved in PSOhub, or has changes still waiting on this iPhone. If you fill in the timesheet on the PSOhub website instead, open this app once so it sees it. The voice plays as the notification sound, and the iPhone vibrates as set in Settings > Sounds & Haptics. Swipe a time left to remove it.")
+                    Text("Reminders come even when the app is closed, but only on days the app hasn't seen filled: hours saved in PSOhub and nothing waiting on this iPhone. If you fill in the timesheet on the PSOhub website, open this app once so it sees it and stops that day's reminders. The voice plays as the notification sound, so it is quiet when the iPhone is on silent or a Focus is on. Open the app at least every two weeks so the reminders stay set ahead. Swipe a time left to remove it.")
                 }
                 Section {
                     LabeledContent("Signed in as", value: Settings.email.isEmpty ? "—" : Settings.email)

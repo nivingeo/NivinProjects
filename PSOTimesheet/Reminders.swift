@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import UserNotifications
+import BackgroundTasks
 
 /// When the daily timesheet reminders go off. Times are minutes after midnight.
 enum ReminderTimes {
@@ -22,13 +23,19 @@ enum ReminderTimes {
 
 /**
  The daily reminders to fill in the timesheet: by default at 5, 6 and 7 PM on weekdays, only
- on days that aren't filed. iOS shows the notification, plays a spoken voice clip the app
- makes on the iPhone, and vibrates as the iPhone's sound settings say.
+ on days that aren't filed. They are set ahead with iOS, so they come even when the app is
+ closed: iOS shows the notification, plays a spoken voice clip the app makes on the iPhone,
+ and vibrates as the iPhone's sound settings say. When the app sees a day is filed, that
+ day's reminders are taken back.
  */
 enum Reminders {
-    static let voiceText = "Your timesheet for today isn't filed yet. Please fill in your timesheet."
+    static let voiceText = "Reminder. Please fill in your timesheet for today."
+    static let refreshID = "app.psotime.timesheet.reminders"
     private static let prefix = "pso.remind."
-    private static let soundName = "pso-reminder.caf"
+    private static let soundName = "pso-reminder-2.caf"
+    private static let oldSounds = ["pso-reminder.caf"]
+    /// iOS keeps 64 waiting notifications per app; a few are left for "Try the reminder now".
+    private static let maxWaiting = 60
     private static let d = UserDefaults.standard
     private static var synth: AVSpeechSynthesizer?
 
@@ -55,7 +62,16 @@ enum Reminders {
         let was = isFiled(day)
         d.set(saved, forKey: "rem.saved|" + k)
         d.set(unsaved, forKey: "rem.unsaved|" + k)
-        if was != isFiled(day) { schedule() }
+        if was != isFiled(day) {
+            schedule()
+            // A reminder already showing for a day that is now filed is taken off too.
+            if isFiled(day) {
+                UNUserNotificationCenter.current().getDeliveredNotifications { notes in
+                    let ids = notes.map(\.request.identifier).filter { $0.hasPrefix(prefix + k) }
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+                }
+            }
+        }
     }
 
     static func isFiled(_ day: Date) -> Bool {
@@ -80,23 +96,37 @@ enum Reminders {
         return st.authorizationStatus == .authorized || st.authorizationStatus == .provisional
     }
 
-    /// iOS keeps up to 64 waiting notifications, so the next two weeks are set ahead and set again each time the app opens.
-    static func schedule() {
+    /// iOS keeps up to 64 waiting notifications, so the next few weeks are set ahead, and set again
+    /// each time the app opens and whenever iOS lets the app refresh in the background.
+    static func schedule() { Task { await scheduleNow() } }
+
+    static func scheduleNow() async {
         let c = UNUserNotificationCenter.current()
-        c.getPendingNotificationRequests { reqs in
-            c.removePendingNotificationRequests(withIdentifiers: reqs.map(\.identifier).filter { $0.hasPrefix(prefix) })
-            guard enabled else { return }
-            let now = Date()
-            let cal = Calendar.current
-            for add in 0..<14 {
-                let day = DateUtil.addDays(DateUtil.startOfDay(now), add)
-                guard ReminderTimes.applies(day, weekdaysOnly: weekdaysOnly), !isFiled(day) else { continue }
-                for t in times {
-                    guard let at = cal.date(bySettingHour: t / 60, minute: t % 60, second: 0, of: day), at > now else { continue }
-                    c.add(request(at, id: prefix + DateUtil.dayString(day) + "." + String(t)))
-                }
+        let waiting = await c.pendingNotificationRequests()
+        c.removePendingNotificationRequests(withIdentifiers: waiting.map(\.identifier).filter { $0.hasPrefix(prefix) })
+        guard enabled else { return }
+        let now = Date()
+        let cal = Calendar.current
+        var count = 0
+        days: for add in 0..<35 {
+            let day = DateUtil.addDays(DateUtil.startOfDay(now), add)
+            guard ReminderTimes.applies(day, weekdaysOnly: weekdaysOnly), !isFiled(day) else { continue }
+            for t in times {
+                guard let at = cal.date(bySettingHour: t / 60, minute: t % 60, second: 0, of: day), at > now else { continue }
+                if count >= maxWaiting { break days }
+                try? await c.add(request(at, id: prefix + DateUtil.dayString(day) + "." + String(t)))
+                count += 1
             }
         }
+        askForRefresh()
+    }
+
+    /// Asks iOS to wake the app in the background now and then to set the reminders ahead again.
+    /// iOS decides when, from how often the app is used, so this only helps.
+    static func askForRefresh() {
+        let r = BGAppRefreshTaskRequest(identifier: refreshID)
+        r.earliestBeginDate = Date().addingTimeInterval(12 * 3600)
+        try? BGTaskScheduler.shared.submit(r)
     }
 
     static func request(_ at: Date, id: String) -> UNNotificationRequest {
@@ -129,7 +159,11 @@ enum Reminders {
     /// Records the reminder in the iPhone's own voice into Library/Sounds, where iOS looks for notification sounds.
     @MainActor
     static func makeVoice() {
-        guard let url = soundURL, !FileManager.default.fileExists(atPath: url.path) else { return }
+        guard let url = soundURL else { return }
+        for old in oldSounds {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent(old))
+        }
+        guard !FileManager.default.fileExists(atPath: url.path) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let s = AVSpeechSynthesizer()
         synth = s

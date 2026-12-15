@@ -16,7 +16,14 @@ struct PSOTimesheetApp: App {
                     UNUserNotificationCenter.current().delegate = ReminderDelegate.shared
                     Task { await Reminders.start() }
                 }
-                .onChange(of: phase) { _, now in if now == .active { model.becameActive() } }
+                .onChange(of: phase) { _, now in
+                    if now == .active { model.becameActive() }
+                    if now == .background { Reminders.schedule() }
+                }
+        }
+        // iOS wakes the app now and then while it is closed: set the reminders ahead again.
+        .backgroundTask(.appRefresh(Reminders.refreshID)) {
+            await Reminders.scheduleNow()
         }
     }
 }

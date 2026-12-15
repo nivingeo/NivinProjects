@@ -5,8 +5,8 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "1.9.12"
-    CURRENT_PROJECT_VERSION: 12
+    MARKETING_VERSION: "1.9.13"
+    CURRENT_PROJECT_VERSION: 13
     SWIFT_VERSION: "5.0"
     PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
     APP_BUNDLE_ID: app.psotime.timesheet
@@ -45,6 +45,8 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         ITSAppUsesNonExemptEncryption: false
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [app.psotime.timesheet.reminders]
         NSCalendarsFullAccessUsageDescription: PSO Timesheet reads the meetings of your work Outlook account so you can add them to your timesheet. Nothing in your calendar is changed.
         NSSpeechRecognitionUsageDescription: PSO Timesheet turns what you say into a timesheet entry while you hold the mic button.
         NSMicrophoneUsageDescription: PSO Timesheet listens only while you hold the mic button, to add a timesheet entry by voice.
