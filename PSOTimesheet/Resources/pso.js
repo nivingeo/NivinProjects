@@ -74,7 +74,7 @@
       }
     } catch (e) {}
   }
-  if (window.__pso && window.__pso.v === 9) return;
+  if (window.__pso && window.__pso.v === 10) return;
 
   var T = function (s) { return (s || '').replace(/\s+/g, ' ').trim(); };
   var MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
@@ -1091,6 +1091,13 @@
     if (!a) return true;
     return !!b && (a === b || a.indexOf(b) >= 0 || b.indexOf(a) >= 0 || c.indexOf(a) >= 0);
   }
+  /* The open box is the one of calendar entry [e]: its project shows in the box. The box lists
+     Customer, Project and Line ID each under its own label, so the List heading "Customer - Project"
+     is never one piece of its text; the entry itself already matched the line's heading. */
+  function boxFits(d, e) {
+    var p = squash(String((e && e.project) || '').replace(/(\.\.\.|\u2026)\s*$/, ''));
+    return !p || squash(textOf(d)).indexOf(p) >= 0;
+  }
   /* The open "Edit registration" box of one entry, with its Date from and Date to. */
   function entryBox() {
     var ds = dialogs();
@@ -1161,10 +1168,10 @@
       var d = await waitUntil(entryBox, 6000);
       if (!d) throw new Error('PSOhub\'s edit box for the entry didn\'t open');
       if (it.code) {
-        var right = await waitUntil(function () { var x = entryBox(); return x && textOf(x).indexOf(it.code) >= 0; }, 2500);
+        var right = await waitUntil(function () { var x = entryBox(); return x && textOf(x).indexOf(it.code) >= 0; }, 5000);
         if (!right) { await closeEntryBox(); continue; }
       }
-      if (it.project && !sameProject(it.project, { project: textOf(d), customer: '' })) { await closeEntryBox(); continue; }
+      if (!boxFits(entryBox() || d, again)) { await closeEntryBox(); continue; }
       var del = within(entryBox() || d, 'button', /^Delete$/)[0];
       if (!del || buttonOff(del)) { await closeEntryBox(); throw new Error('PSOhub won\'t delete this entry (approved or locked)'); }
       job.step = 'Deleting the entry';
@@ -1236,10 +1243,10 @@
       var d = await waitUntil(entryBox, 6000);
       if (!d) throw new Error('PSOhub\'s edit box for the entry didn\'t open');
       if (it.code) {
-        var right = await waitUntil(function () { var x = entryBox(); return x && textOf(x).indexOf(it.code) >= 0; }, 2500);
+        var right = await waitUntil(function () { var x = entryBox(); return x && textOf(x).indexOf(it.code) >= 0; }, 5000);
         if (!right) { await closeEntryBox(); continue; }
       }
-      if (it.project && !sameProject(it.project, { project: textOf(d), customer: '' })) { await closeEntryBox(); continue; }
+      if (!boxFits(entryBox() || d, again)) { await closeEntryBox(); continue; }
       var f = stampInputs(d);
       var hint = f.from.getAttribute('placeholder') || '';
       if (readStamp(f.from.value) === want && readStamp(f.to.value) === wantEnd) { await closeEntryBox(); return { start: want, end: wantEnd, same: true }; }
@@ -1557,7 +1564,7 @@
   }
 
   window.__pso = {
-    v: 9,
+    v: 10,
     state: function () { return JSON.stringify(readState()); },
     stopJob: function () { if (!job.done) job.stop = true; return 'ok'; },
 
