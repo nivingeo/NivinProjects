@@ -2,6 +2,11 @@
  * Reads the timesheet week grid and types hours into it, exactly as a person
  * would. It never presses a submit or approval button. */
 (function () {
+  /* The bridge's version. The check below and window.__pso.v both use it, so
+     they can never disagree. When they did (1.9.14), every call from the app
+     installed the bridge again, which threw away the running job, and the app
+     got an empty answer. */
+  var VERSION = 13;
   /* Watches PSOhub's own requests to its server. It counts them, so the app can
      tell when a list has finished loading, and keeps the last few list answers
      in this page's memory only, so the app can learn how PSOhub asks for a list
@@ -74,7 +79,7 @@
       }
     } catch (e) {}
   }
-  if (window.__pso && window.__pso.v === 12) return;
+  if (window.__pso && window.__pso.v === VERSION) return;
 
   var T = function (s) { return (s || '').replace(/\s+/g, ' ').trim(); };
   var MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
@@ -1677,7 +1682,7 @@
   }
 
   window.__pso = {
-    v: 11,
+    v: VERSION,
     state: function () { return JSON.stringify(readState()); },
     stopJob: function () { if (!job.done) job.stop = true; return 'ok'; },
 

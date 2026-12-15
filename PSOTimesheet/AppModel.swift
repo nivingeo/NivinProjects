@@ -812,12 +812,12 @@ final class AppModel: ObservableObject {
 
     /// Runs one job on PSOhub's page with a progress box. Nil when another job is still running.
     func runJob(_ name: String, _ args: [String: Any], timeout: TimeInterval, title: String,
-                canStop: Bool = false) async -> Result<[String: Any], PsoBridge.JobError>? {
+                canStop: Bool = false, retries: Int = 0) async -> Result<[String: Any], PsoBridge.JobError>? {
         if jobRunning { toast("PSOhub is still busy with the last step. Try again in a moment."); return nil }
         jobTitle = title
         jobStep = ""
         jobCanStop = canStop
-        let r = await bridge.runJob(name, args, timeout: timeout) { [weak self] step in
+        let r = await bridge.runJob(name, args, timeout: timeout, retries: retries) { [weak self] step in
             if !step.trimmingCharacters(in: .whitespaces).isEmpty { self?.jobStep = step }
         }
         jobTitle = nil
@@ -842,7 +842,7 @@ final class AppModel: ObservableObject {
         var args: [String: Any] = ["kind": tab, "tab": tab, "field": field]
         if !customer.isEmpty { args["customer"] = customer }
         if !project.isEmpty && field == "Line ID" { args["project"] = project }
-        guard let res = await runJob("options", args, timeout: 90, title: "Loading \(field == "Line ID" ? "line ID" : field.lowercased()) list from PSOhub…") else { return nil }
+        guard let res = await runJob("options", args, timeout: 90, title: "Loading \(field == "Line ID" ? "line ID" : field.lowercased()) list from PSOhub…", retries: 2) else { return nil }
         switch res {
         case .failure(let e):
             say("PSOhub didn't finish", e.message + "\n\nTap ⟳ to reload the week and check it.")
@@ -1303,7 +1303,8 @@ final class AppModel: ObservableObject {
         func finish(_ note: String?) async {
             await refresh("Loading the week…")
             let newProjects = catalog.projectCount - projectsBefore, newLines = catalog.lineCount - linesBefore
-            if let note { say("Lists from PSOhub", note) }
+            if note != nil && auto { toast("Some of PSOhub's lists didn't answer at sign-in. Pull everything (menu ⋯) reads just those.") }
+            else if let note { say("Lists from PSOhub", note) }
             else if fresh { toast("Saved \(catalog.projectCount) projects and \(catalog.lineCount) line IDs on this phone.") }
             else if newProjects <= 0 && newLines <= 0 {
                 if !auto { toast("Everything is already on this phone: \(catalog.projectCount) projects, \(catalog.lineCount) line IDs.") }
@@ -1311,11 +1312,13 @@ final class AppModel: ObservableObject {
                 toast("Added \(max(newProjects, 0)) projects and \(max(newLines, 0)) line IDs. \(catalog.projectCount) projects are on this phone.")
             }
         }
-        guard let res = await runJob("catalog", args("Project"), timeout: 15 * 60, title: title, canStop: true) else { return }
+        guard let res = await runJob("catalog", args("Project"), timeout: 15 * 60, title: title, canStop: true, retries: 2) else { return }
         let r: [String: Any]
         switch res {
         case .failure(let e):
             await refresh()
+            // The quiet pull at sign-in never stops you with a message: the lists already on the phone are used.
+            if auto { toast("PSOhub's lists didn't load just now. The app uses the lists on this phone; pull again from ⋯ when you like."); return }
             say(fresh ? "Lists didn't load" : "Some lists didn't load",
                 e.message + "\n\nWhat was already on the phone is kept. Try again from ⋯ > Pull everything from PSOhub.")
             return
@@ -1336,7 +1339,7 @@ final class AppModel: ObservableObject {
             busy += res.int("busy")
         }
         collect(r, "")
-        guard let res2 = await runJob("catalog", args("Internal"), timeout: 5 * 60, title: "Getting internal projects…", canStop: true) else { return }
+        guard let res2 = await runJob("catalog", args("Internal"), timeout: 5 * 60, title: "Getting internal projects…", canStop: true, retries: 2) else { return }
         switch res2 {
         case .failure(let e):
             await finish("Customer projects were saved, but internal projects didn't load: \(e.message)")

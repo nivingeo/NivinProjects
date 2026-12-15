@@ -11,6 +11,9 @@ final class PsoBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     let web: WKWebView
     private let script: String
+    /// pso.js's own version (its `var VERSION`). Up to 1.9.14 this file checked for version 7 while pso.js had
+    /// moved on to 8 and later, so no call reached the page. Reading it from the script keeps the two the same.
+    private let version: String
     private var waitToken = 0
 
     override init() {
@@ -21,6 +24,7 @@ final class PsoBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
         web.customUserAgent = PsoBridge.desktopAgent
         let url = Bundle.main.url(forResource: "pso", withExtension: "js")
         script = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        version = PsoBridge.version(of: script)
         super.init()
         web.navigationDelegate = self
         web.uiDelegate = self
@@ -40,6 +44,14 @@ final class PsoBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    /// The number in pso.js's `var VERSION = <n>;`.
+    nonisolated static func version(of script: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: "var VERSION = (\\d+);"),
+              let m = re.firstMatch(in: script, range: NSRange(script.startIndex..., in: script)),
+              let r = Range(m.range(at: 1), in: script) else { return "0" }
+        return String(script[r])
+    }
+
     nonisolated static func text(of value: Any?) -> String? {
         switch value {
         case nil: return nil
@@ -55,7 +67,7 @@ final class PsoBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// Calls window.__pso.<call>, putting pso.js on the page first when the page doesn't have it yet.
     func call(_ call: String) async -> String? {
-        let js = "(function(){try{if(!(window.__pso&&window.__pso.v===7))return '__nopso__';return window.__pso.\(call);}catch(e){return 'error:'+e.message;}})()"
+        let js = "(function(){try{if(!(window.__pso&&window.__pso.v===\(version)))return '__nopso__';return window.__pso.\(call);}catch(e){return 'error:'+e.message;}})()"
         var r = await eval(js)
         if r == "__nopso__" {
             _ = await eval("(function(){try{\(script)\n;return 'ok';}catch(e){return 'error:'+e.message;}})()")
@@ -98,22 +110,54 @@ final class PsoBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Asks a running list pull to stop after the project it is on.
     func stopJob() { Task { _ = await call("stopJob()") } }
 
-    struct JobError: Error { let message: String }
+    struct JobError: Error { let message: String; var retry = false }
 
-    /// Starts a job in pso.js and checks it every 0.4 s. `progress` gets the page's step text.
-    func runJob(_ name: String, _ args: [String: Any], timeout: TimeInterval,
+    static let lost = "PSOhub's page reloaded during this step, so it didn't finish. Nothing was lost on the phone."
+
+    /// The job number in pso.js's "started:<id>" answer.
+    nonisolated static func jobId(_ r: String?) -> Int? {
+        guard let r, r.hasPrefix("started:") else { return nil }
+        return Int(r.dropFirst("started:".count))
+    }
+
+    /// True when a jobStatus answer is for job `id` and, once done, carries a result or an error.
+    nonisolated static func jobIsMine(_ o: [String: Any], _ id: Int) -> Bool {
+        if (o["id"] as? NSNumber)?.intValue != id { return false }
+        if !o.bool("done") { return true }
+        return o["result"] is [String: Any] || !o.str("error").isEmpty
+    }
+
+    /// Starts a job in pso.js and checks it every 0.4 s. `progress` gets the page's step text. Only the job this
+    /// call started counts. `retries` starts a lost job again after a short wait; use it only for jobs that read.
+    func runJob(_ name: String, _ args: [String: Any], timeout: TimeInterval, retries: Int = 0,
                 progress: @escaping (String) -> Void) async -> Result<[String: Any], JobError> {
+        var left = retries
+        while true {
+            let r = await runJobOnce(name, args, timeout: timeout, progress: progress)
+            if case .failure(let e) = r, e.retry, left > 0 {
+                left -= 1
+                progress("Trying again…")
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                continue
+            }
+            return r
+        }
+    }
+
+    private func runJobOnce(_ name: String, _ args: [String: Any], timeout: TimeInterval,
+                            progress: @escaping (String) -> Void) async -> Result<[String: Any], JobError> {
         cancelWaits()
         let r = await call("job(\(jsQuote(name)),\(jsQuote(jsonString(args))))")
-        guard let r, r.hasPrefix("started") else {
+        guard let id = PsoBridge.jobId(r) else {
             return .failure(JobError(message: r == "busy" ? "PSOhub is still busy with the last step. Try again in a moment."
-                                                          : "The app couldn't start that on PSOhub's page (\(r ?? "no answer"))."))
+                                                          : "The app couldn't start that on PSOhub's page (\(r ?? "no answer")).", retry: true))
         }
         let start = Date()
         while true {
             guard let o = jsonObject(await call("jobStatus()")) else {
-                return .failure(JobError(message: "PSOhub's page stopped answering."))
+                return .failure(JobError(message: "PSOhub's page stopped answering.", retry: true))
             }
+            if !PsoBridge.jobIsMine(o, id) { return .failure(JobError(message: PsoBridge.lost, retry: true)) }
             if o.bool("done") {
                 let err = o.str("error")
                 if !err.isEmpty { return .failure(JobError(message: err)) }
