@@ -408,8 +408,13 @@ final class AppModel: ObservableObject {
     func redraw() { if let s = state { render(s) } }
 
     var unsavedCount: Int {
-        edits.count + pending.filter { p in let r = rowOf(p); return !edits.keys.contains { $0.row == r } }.count +
-            dirtyDescs().filter { !edits.keys.contains(CellKey(row: $0.0.row, day: $0.1)) }.count
+        let descs = dirtyDescs()
+        let newLines = pending.filter { p in let r = rowOf(p); return !edits.keys.contains { $0.row == r } }.count
+        let descN = descs.filter { !edits.keys.contains(CellKey(row: $0.0.row, day: $0.1)) }.count
+        let timeN = timesDirty().filter { l, d in
+            edits[CellKey(row: l.row, day: d)] == nil && !descs.contains { $0.0.row == l.row && $0.1 == d }
+        }.count
+        return edits.count + newLines + descN + timeN
     }
 
     func blankLine(_ s: PageState, _ p: PendingLine) -> Line {
@@ -735,8 +740,13 @@ final class AppModel: ObservableObject {
         let n = unsavedCount
         if n == 0 { toast("Everything is saved in PSOhub."); return }
         let day = selectedDay
-        let onDay = edits.keys.filter { $0.day == day }.count +
-            dirtyDescs(s, days: [day]).filter { edits[CellKey(row: $0.0.row, day: $0.1)] == nil }.count
+        let dayDescs = dirtyDescs(s, days: [day])
+        let dayEdits = edits.keys.filter { $0.day == day }.count
+        let dayDescN = dayDescs.filter { edits[CellKey(row: $0.0.row, day: $0.1)] == nil }.count
+        let dayTimes = timesDirty(s, days: [day]).filter { l, d in
+            edits[CellKey(row: l.row, day: d)] == nil && !dayDescs.contains { $0.0.row == l.row && $0.1 == d }
+        }.count
+        let onDay = dayEdits + dayDescN + dayTimes
         var actions: [AppAlert.Action] = []
         if onDay > 0 {
             let name = day < s.dayLabels.count ? s.dayLabels[day] : "this day"
@@ -757,7 +767,8 @@ final class AppModel: ObservableObject {
         }
         let count = edits.keys.filter { days.contains($0.day) }.count
         let descN = dirtyDescs(s, days: days).count
-        if lines.isEmpty && count == 0 && descN == 0 { toast("Nothing to save on that day."); return }
+        let timeN = timesToSend(s, days)
+        if lines.isEmpty && count == 0 && descN == 0 && timeN == 0 { toast("Nothing to save on that day."); return }
         let over = overfullDays(s).filter { days.contains($0) }
         if !over.isEmpty {
             say("Too many hours", over.map { s.dayLabels[$0] }.joined(separator: ", ") + " would be over 24 hours. Please fix it first.")
@@ -771,6 +782,7 @@ final class AppModel: ObservableObject {
         }
         if count > 0 { msg += (lines.isEmpty ? "" : "\n") + "Saves \(count) \(plural(count, "entry", "entries")) for \(scope).\n" }
         if descN > 0 { msg += "Sends \(descN) \(plural(descN, "description", "descriptions")) through PSOhub's Edit description box.\n" }
+        if timeN > 0 { msg += "Sets the start and end time of \(timeN) \(plural(timeN, "entry", "entries")) in PSOhub's calendar.\n" }
         msg += "\nNothing is submitted for approval."
         let ids = lines.map { $0.id }
         confirm("Save to PSOhub?", msg, "Save") { [weak self] in Task { await self?.runSave(ids, days) } }
@@ -848,11 +860,13 @@ final class AppModel: ObservableObject {
         await saveDescs(days, &failed, linesOnly: false)
     }
 
-    /// Sends the descriptions changed on the phone, one at a time, through PSOhub's Edit description box.
+    /// Sends the descriptions changed on the phone, one at a time, through PSOhub's Edit description box,
+    /// then sets the start and end times in PSOhub's calendar and reads them back.
     private func saveDescs(_ days: Set<Int>, _ failed: inout [String], linesOnly: Bool) async {
         var sent = 0
+        var work: [(Line, Int)] = []
         if let s = state, let mon = s.weekMonday {
-            let work = dirtyDescs(s, days: days).filter { $0.0.row >= 0 }
+            work = dirtyDescs(s, days: days).filter { $0.0.row >= 0 }
             for (i, (l, d)) in work.enumerated() {
                 let project = s.projectOf(l)
                 let text = descLog.get(mon, project, l.task, d) ?? ""
@@ -866,6 +880,7 @@ final class AppModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
+        sent += await syncTimes(days, &failed, ran: !work.isEmpty || !linesOnly)
         if sent > 0 || linesOnly { reloadDrafts = true; await refresh() }
         if failed.isEmpty {
             let left = unsavedCount
@@ -875,6 +890,124 @@ final class AppModel: ObservableObject {
         } else {
             say("Some changes didn't save", failed.joined(separator: "\n") +
                 "\n\nThey're still on this phone. Tap Save to try again, or Open PSOhub to check them on PSOhub's own page.")
+        }
+    }
+
+    // MARK: - Start and end times in PSOhub's calendar
+
+    /// The start and end PSOhub should show for an entry: its start time on the phone, running for the
+    /// entry's hours. PSOhub has no break, so an entry with a break ends earlier there. An entry made of
+    /// several meetings starts at the first one. Nil when the phone has no time for it.
+    func wantedTimes(_ s: PageState, _ l: Line, _ d: Int) -> Times? {
+        let h = cellHours(l, d)
+        guard h > 0, let start = timesOf(s, l, d)?.start ?? meetingsOn(s, l, d).map({ $0.start }).min() else { return nil }
+        return Times(start: start, end: start + Int((h * 60).rounded()))
+    }
+
+    /// Entries on PSOhub's week whose start and end on the phone differ from what PSOhub's calendar last showed.
+    func timesDirty(_ st: PageState? = nil, days: Set<Int>? = nil) -> [(Line, Int)] {
+        guard let s = st ?? state, let mon = s.weekMonday else { return [] }
+        var out: [(Line, Int)] = []
+        for l in s.lines where l.row >= 0 {
+            for d in l.days.indices where (days == nil || days!.contains(d)) && !l.days[d].locked {
+                guard let w = wantedTimes(s, l, d) else { continue }
+                let p = timeLog.pso(mon, s.projectOf(l), l.task, d)
+                if p == nil || p!.start != w.start || p!.end != w.end { out.append((l, d)) }
+            }
+        }
+        return out
+    }
+
+    /// How many entries a Save of `days` sets the times of: those changed here, plus new hours that have a time.
+    func timesToSend(_ s: PageState, _ days: Set<Int>) -> Int {
+        guard let mon = s.weekMonday else { return 0 }
+        var keys = Set(timesDirty(s, days: days).map { CellKey(row: $0.0.row, day: $0.1) })
+        for (k, h) in edits where k.row >= 0 && days.contains(k.day) && h > 0 {
+            guard let l = s.lines.first(where: { $0.row == k.row }) else { continue }
+            if timesOf(s, l, k.day) != nil || timeLog.get(mon, s.projectOf(l), l.task, k.day) != nil { keys.insert(k) }
+        }
+        return keys.count + pending.filter { p in let r = rowOf(p); return edits.keys.contains { $0.row == r && days.contains($0.day) } }.count
+    }
+
+    /// After the hours are in, sets each entry's start and end in PSOhub's Calendar view where the phone has
+    /// other times, then reads every entry's times back, so the week shows on the phone what PSOhub shows.
+    /// `ran` says hours or descriptions went to PSOhub, which is worth a read even when no time changed.
+    /// Returns 1 when PSOhub's page was used, so the week gets reloaded.
+    private func syncTimes(_ days: Set<Int>, _ failed: inout [String], ran: Bool) async -> Int {
+        guard let s = state, let mon = s.weekMonday else { return 0 }
+        let work = timesDirty(s, days: days)
+        if work.isEmpty && !ran { return 0 }
+        var items: [[String: Any]] = []
+        for (l, d) in work {
+            guard let w = wantedTimes(s, l, d) else { continue }
+            let first = l.task.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
+            let code = first.first?.isNumber == true ? first : ""
+            items.append(["row": l.row, "day": d, "code": code, "project": s.projectOf(l), "hours": cellHours(l, d), "start": w.start])
+        }
+        let expect = s.lines.filter { $0.row >= 0 }.reduce(0) { n, l in n + days.filter { cellHours(l, $0) > 0 }.count }
+        let args: [String: Any] = ["monday": mon, "items": items, "days": days.sorted(), "expect": expect]
+        let title = items.isEmpty ? "Reading PSOhub's times…"
+            : "Setting \(items.count) start and end \(plural(items.count, "time", "times")) in PSOhub…"
+        let res = await runJob("times", args, timeout: 45 + 15 * Double(items.count), title: title)
+        switch res {
+        case .success(let r)?: applyPsoTimes(s, r, &failed)
+        case .failure(let e)?: if !items.isEmpty { failed.append("Start and end times (\(e.message))") }
+        case nil: if !items.isEmpty { failed.append("Start and end times (busy)") }
+        }
+        return 1
+    }
+
+    /// Keeps what PSOhub's calendar shows: the times it took, and every other entry's times where it's clear which line it is.
+    func applyPsoTimes(_ s: PageState, _ r: [String: Any], _ failed: inout [String]) {
+        guard let mon = s.weekMonday else { return }
+        func num(_ o: [String: Any], _ k: String) -> Double { (o[k] as? NSNumber)?.doubleValue ?? Double(o.str(k)) ?? 0 }
+        var pool = (r["entries"] as? [[String: Any]]) ?? []
+        var handled = Set<CellKey>()
+        for o in (r["set"] as? [[String: Any]]) ?? [] {
+            let row = o.int("row"), d = o.int("day")
+            guard let l = s.lines.first(where: { $0.row == row }) else { continue }
+            handled.insert(CellKey(row: row, day: d))
+            let p = s.projectOf(l)
+            if o.bool("ok") {
+                let t = Times(start: o.int("start"), end: o.int("end"))
+                timeLog.putPso(mon, p, l.task, d, t)
+                if timeLog.get(mon, p, l.task, d) == nil { timeLog.put(mon, p, l.task, d, t) }
+                if let i = pool.firstIndex(where: { $0.int("day") == d && $0.int("start") == t.start && $0.int("end") == t.end }) { pool.remove(at: i) }
+            } else {
+                failed.append("Start and end time, \(describe(s, CellKey(row: row, day: d))) (\(o.str("why")))")
+            }
+        }
+        // Every other entry: only where one line and one calendar entry fit (same day, project and hours).
+        func squash(_ x: String) -> String {
+            x.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        }
+        func fits(_ title: String, _ e: [String: Any]) -> Bool {
+            let a = squash(title), b = squash(e.str("project")), c = squash(e.str("customer") + " " + e.str("project"))
+            return a.isEmpty || (!b.isEmpty && (a == b || a.contains(b) || b.contains(a) || c.contains(a)))
+        }
+        let lines = s.lines.filter { $0.row >= 0 }
+        for d in Set(pool.map { $0.int("day") }).sorted() {
+            for l in lines where !handled.contains(CellKey(row: l.row, day: d)) {
+                let h = cellHours(l, d)
+                guard h > 0 else { continue }
+                let p = s.projectOf(l)
+                let mine = pool.filter { $0.int("day") == d && fits(p, $0) && abs(num($0, "hours") - h) < 0.01 }
+                let rivals = lines.filter { o in
+                    o.row != l.row && abs(cellHours(o, d) - h) < 0.01 && mine.contains { fits(s.projectOf(o), $0) }
+                }.count
+                guard mine.count == 1, rivals == 0 else { continue }
+                let e = mine[0]
+                let t = Times(start: e.int("start"), end: e.int("end"))
+                let w = wantedTimes(s, l, d)
+                let old = timeLog.pso(mon, p, l.task, d)
+                let changedHere = w != nil && (old == nil || old!.start != w!.start || old!.end != w!.end)
+                timeLog.putPso(mon, p, l.task, d, t)
+                // A time changed on the phone and not yet sent stays; otherwise the phone shows PSOhub's.
+                if !changedHere && (w == nil || w!.start != t.start || w!.end != t.end) { timeLog.put(mon, p, l.task, d, t) }
+                if let i = pool.firstIndex(where: { $0.int("day") == e.int("day") && $0.int("start") == t.start && $0.int("end") == t.end && $0.str("project") == e.str("project") }) {
+                    pool.remove(at: i)
+                }
+            }
         }
     }
 
@@ -890,6 +1023,12 @@ final class AppModel: ObservableObject {
                 "Undo all", destructive: true) { [weak self] in
             guard let self, let s = self.state else { return }
             if let mon = s.weekMonday { for (p, t, d) in self.descLog.dirty(mon) { self.descLog.revert(mon, p, t, d) } }
+            if let mon = s.weekMonday {
+                // Times changed here go back to what PSOhub's calendar last showed.
+                for (l, d) in self.timesDirty(s) where self.edits[CellKey(row: l.row, day: d)] == nil {
+                    self.timeLog.put(mon, s.projectOf(l), l.task, d, self.timeLog.pso(mon, s.projectOf(l), l.task, d))
+                }
+            }
             if let mon = s.weekMonday {
                 for e in self.meetLog.all(mon) {
                     guard let k = e.target, let l = self.lineForTarget(s, k) else { continue }
@@ -1211,7 +1350,7 @@ final class AppModel: ObservableObject {
                     dirtyDescs(s, days: [day]).filter { edits[CellKey(row: $0.0.row, day: $0.1)] == nil }.count
                 if others > 0 { t += " It also saves the \(others) other \(plural(others, "change", "changes")) waiting on that day." }
             }
-            if d.start != nil { t += " Start and end times stay on this phone." }
+            if d.start != nil { t += " The start and end time go to PSOhub's calendar too." }
             return (true, t + " Nothing is submitted for approval.")
         }
         guard let line = voiceLine(d, s), let day = voiceDay(d, s) else { return (false, "Choose the line again for this week.") }
@@ -1222,7 +1361,7 @@ final class AppModel: ObservableObject {
         let others = edits.keys.filter { $0.day == day && $0.row != line.row }.count +
             dirtyDescs(s, days: [day]).filter { $0.0.row != line.row && edits[CellKey(row: $0.0.row, day: $0.1)] == nil }.count
         if others > 0 { t += " It also saves the \(others) other \(plural(others, "change", "changes")) waiting on that day." }
-        if d.start != nil { t += " Start and end times stay on this phone." }
+        if d.start != nil { t += " The start and end time go to PSOhub's calendar too." }
         return (true, t + " Nothing is submitted for approval.")
     }
 

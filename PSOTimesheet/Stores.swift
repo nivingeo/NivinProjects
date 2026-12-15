@@ -265,12 +265,21 @@ final class Drafts {
     }
 }
 
-/// PSOhub keeps hours only, so the app keeps each entry's start and end time on the phone.
+/// Each entry's start and end time on the phone, and the start and end PSOhub's calendar last showed for it ("p|" keys).
 final class TimeLog {
     private func key(_ m: String, _ p: String, _ t: String, _ d: Int) -> String { "time|\(m)|\(p)|\(t)|\(d)" }
     func get(_ m: String, _ p: String, _ t: String, _ d: Int) -> Times? { Times.decode(defaults.string(forKey: key(m, p, t, d))) }
     func put(_ m: String, _ p: String, _ t: String, _ d: Int, _ v: Times?) {
-        if let v { defaults.set(v.encode(), forKey: key(m, p, t, d)) } else { defaults.removeObject(forKey: key(m, p, t, d)) }
+        if let v { defaults.set(v.encode(), forKey: key(m, p, t, d)) } else {
+            // An entry with no times left has none in PSOhub to remember either.
+            defaults.removeObject(forKey: key(m, p, t, d))
+            defaults.removeObject(forKey: "p|" + key(m, p, t, d))
+        }
+    }
+    /// The start and end PSOhub's calendar showed for the entry the last time the app read it.
+    func pso(_ m: String, _ p: String, _ t: String, _ d: Int) -> Times? { Times.decode(defaults.string(forKey: "p|" + key(m, p, t, d))) }
+    func putPso(_ m: String, _ p: String, _ t: String, _ d: Int, _ v: Times?) {
+        if let v { defaults.set(v.encode(), forKey: "p|" + key(m, p, t, d)) } else { defaults.removeObject(forKey: "p|" + key(m, p, t, d)) }
     }
     var useTimes: Bool {
         get { defaults.object(forKey: "time.use") == nil ? true : defaults.bool(forKey: "time.use") }

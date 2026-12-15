@@ -74,7 +74,7 @@
       }
     } catch (e) {}
   }
-  if (window.__pso && window.__pso.v === 7) return;
+  if (window.__pso && window.__pso.v === 8) return;
 
   var T = function (s) { return (s || '').replace(/\s+/g, ' ').trim(); };
   var MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july',
@@ -1027,6 +1027,185 @@
         stopped: !!job.stop, skipped: skipped, why: why };
   }
 
+  /* ---------------------------------------------------------------
+   * PSOhub's Calendar view. Hours typed into the List grid start at
+   * 8:00 AM there; each entry's own edit box has a Date from and a
+   * Date to. These read the entries' times and set them.
+   * ------------------------------------------------------------- */
+  var ENTRY_RE = /^(\d{1,2}):(\d{2})\s*([AP]M)?\s*[–—-]\s*(\d{1,2}):(\d{2})\s*([AP]M)?\s+(.+?)\s*\|\s*([\d.,:]+)\s*h(?:ou)?rs?$/i;
+  function clockMins(h, m, ap) {
+    h = +h; m = +m;
+    if (ap) { ap = ap.toUpperCase(); if (h === 12) h = 0; if (ap === 'PM') h += 12; }
+    return h * 60 + m;
+  }
+  function calOn() { return /\/calendar\/?$/.test(location.pathname); }
+  function listOn() { return /\/list\/?$/.test(location.pathname); }
+  function dayHeads() {
+    return byText('[role=columnheader],th,button', /^\d{1,2}\s+(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*$/i).map(function (h) {
+      var m = /^(\d{1,2})\s+(\w{3})/i.exec(textOf(h));
+      var r = h.getBoundingClientRect();
+      var name = m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
+      return { day: DAYS.indexOf(name), date: +m[1], left: r.left, right: r.right };
+    }).filter(function (d) { return d.day >= 0 && d.right > d.left; });
+  }
+  /* Every entry the calendar draws, with its day, start and end in minutes after midnight, and hours. */
+  function calEntries() {
+    var heads = dayHeads();
+    var all = Array.prototype.slice.call(document.querySelectorAll('button,[role=button]')).filter(visible);
+    var hits = all.filter(function (el) { return ENTRY_RE.test(textOf(el)); });
+    hits = hits.filter(function (e) { return !hits.some(function (o) { return o !== e && e.contains(o); }); });
+    var out = [];
+    hits.forEach(function (el) {
+      var m = ENTRY_RE.exec(textOf(el));
+      var r = el.getBoundingClientRect(), cx = r.left + Math.min(r.width / 2, 12);
+      var h = heads.filter(function (d) { return cx >= d.left - 1 && cx <= d.right + 1; })[0];
+      if (!h) return;
+      var start = clockMins(m[1], m[2], m[3] || m[6]), end = clockMins(m[4], m[5], m[6] || m[3]);
+      if (end <= start) end += 24 * 60;
+      var parts = m[7].split('|').map(T);
+      out.push({ el: el, day: h.day, start: start, end: end, hours: parseHoursJs(m[8]),
+        customer: parts[0] || '', project: parts[1] || '', task: parts.slice(2).join(' | ') });
+    });
+    return out;
+  }
+  function plainEntry(e) { return { day: e.day, start: e.start, end: e.end, hours: e.hours, customer: e.customer, project: e.project, task: e.task }; }
+  function squash(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }
+  /* The project heading from the List view and a calendar entry's project name agree. */
+  function sameProject(title, e) {
+    var a = squash(title), b = squash(e.project), c = squash(e.customer + ' ' + e.project);
+    if (!a) return true;
+    return !!b && (a === b || a.indexOf(b) >= 0 || b.indexOf(a) >= 0 || c.indexOf(a) >= 0);
+  }
+  /* The open "Edit registration" box of one entry, with its Date from and Date to. */
+  function entryBox() {
+    var ds = dialogs();
+    for (var i = 0; i < ds.length; i++) {
+      var f = stampInputs(ds[i]);
+      if (f.from && f.to) return ds[i];
+    }
+    return null;
+  }
+  function stampInputs(d) {
+    var ins = Array.prototype.slice.call(d.querySelectorAll('input')).filter(visible);
+    var named = function (i) { return (i.getAttribute('aria-label') || '') + ' ' + (i.getAttribute('name') || '') + ' ' + (i.id || ''); };
+    var dates = ins.filter(function (i) {
+      return /y{4}/i.test(i.getAttribute('placeholder') || '') || /^\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}\s+\d{1,2}:\d{2}/.test(i.value || '');
+    });
+    var from = dates.filter(function (i) { return /from|start/i.test(named(i)); })[0] || dates[0] || null;
+    var to = dates.filter(function (i) { return i !== from && /\bto\b|date.?to|end/i.test(named(i)); })[0] || dates.filter(function (i) { return i !== from; })[0] || null;
+    var total = ins.filter(function (i) { return /total/i.test(named(i)); })[0] ||
+      ins.filter(function (i) { return /^\s*\d+([.,]\d+)?\s*h\s*$/i.test(i.value || ''); })[0] || null;
+    return { from: from, to: to, total: total };
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  /* A date and time written the way the box's own hint shows, e.g. "MM/dd/yyyy hh:mm AM/PM". */
+  function stamp(pattern, ymd, min) {
+    var p = /y{4}/.test(pattern || '') ? pattern : 'MM/dd/yyyy hh:mm AM/PM';
+    var h = Math.floor(min / 60), mm = min % 60;
+    var map = { yyyy: String(ymd[0]), MM: pad2(ymd[1]), dd: pad2(ymd[2]), HH: pad2(h), hh: pad2(h % 12 || 12), mm: pad2(mm),
+      'AM/PM': h < 12 ? 'AM' : 'PM', 'aa': h < 12 ? 'AM' : 'PM', 'a': h < 12 ? 'AM' : 'PM' };
+    return p.replace(/yyyy|MM|dd|HH|hh|mm|AM\/PM|aa|a/g, function (k) { return map[k]; });
+  }
+  function readStamp(v) {
+    var m = /(\d{1,2}):(\d{2})\s*([AP]M)?/i.exec(v || '');
+    return m ? clockMins(m[1], m[2], m[3]) : -1;
+  }
+  async function closeEntryBox() {
+    var d = entryBox();
+    if (!d) return;
+    var c = within(d, 'button', /^Cancel$/)[0];
+    if (c) clickEl(c);
+    await waitUntil(function () { return !entryBox(); }, 5000);
+    await sleep(300);
+  }
+  async function showCalendar(fullWeek) {
+    if (!calOn()) {
+      var b = button(/^\W*Calendar$/);
+      if (!b) throw new Error('PSOhub shows no Calendar view on this week');
+      clickEl(b);
+    }
+    var ok = await waitUntil(function () { return calOn() && dayHeads().length >= 5; }, 12000);
+    if (!ok) throw new Error('PSOhub\'s Calendar view didn\'t open');
+    if (fullWeek && dayHeads().length < 7) {
+      var fw = button(/^Full Week$/i);
+      if (fw) { clickEl(fw); await waitUntil(function () { return dayHeads().length >= 7; }, 5000); }
+    }
+    await settleNet(4000);
+    await sleep(300);
+  }
+  async function showList() {
+    if (!listOn()) {
+      var b = button(/^\W*List$/);
+      if (b) clickEl(b);
+    }
+    await waitUntil(function () { return listOn() && (rows().length > 0 || byText('div,span,p', /^No lines yet$/).length > 0); }, 12000);
+    await settleNet(3000);
+  }
+  /* Opens the entry of line [it] on its day, sets its start and end, and saves only that box. */
+  async function setOneTime(it, ymd) {
+    var tries = calEntries().filter(function (e) { return e.day === it.day; });
+    var exact = tries.filter(function (e) { return sameProject(it.project, e) && Math.abs(e.hours - it.hours) < 0.01; });
+    var near = tries.filter(function (e) { return exact.indexOf(e) < 0 && sameProject(it.project, e); });
+    var order = exact.concat(near);
+    if (!it.code) {
+      /* No line number to check in the box (an absence or holiday): only one clear match will do. */
+      if (exact.length !== 1) throw new Error('PSOhub\'s calendar shows ' + (exact.length ? exact.length + ' entries' : 'no entry') + ' like it on that day');
+      order = exact;
+    }
+    if (!order.length) throw new Error('PSOhub\'s calendar shows no entry for it on that day');
+    var want = it.start, wantEnd = it.start + Math.round(it.hours * 60);
+    if (wantEnd > 24 * 60) throw new Error('it would run past midnight');
+    if (!it.code && order[0].start === want && order[0].end === wantEnd) return { start: want, end: wantEnd, same: true };
+    for (var i = 0; i < order.length && i < 8; i++) {
+      if (job.stop) throw new Error('Stopped');
+      /* Find it again, as the same one of any look-alikes: the calendar redraws itself. */
+      var sig = function (e) { return e.day + '|' + e.start + '|' + e.end + '|' + e.hours + '|' + e.project + '|' + e.task; };
+      var nth = order.slice(0, i).filter(function (e) { return sig(e) === sig(order[i]); }).length;
+      var again = calEntries().filter(function (e) { return sig(e) === sig(order[i]); })[nth];
+      if (!again) continue;
+      clickEl(again.el);
+      var d = await waitUntil(entryBox, 6000);
+      if (!d) throw new Error('PSOhub\'s edit box for the entry didn\'t open');
+      if (it.code) {
+        var right = await waitUntil(function () { var x = entryBox(); return x && textOf(x).indexOf(it.code) >= 0; }, 2500);
+        if (!right) { await closeEntryBox(); continue; }
+      }
+      if (it.project && !sameProject(it.project, { project: textOf(d), customer: '' })) { await closeEntryBox(); continue; }
+      var f = stampInputs(d);
+      var hint = f.from.getAttribute('placeholder') || '';
+      if (readStamp(f.from.value) === want && readStamp(f.to.value) === wantEnd) { await closeEntryBox(); return { start: want, end: wantEnd, same: true }; }
+      if (f.from.disabled || f.from.readOnly || f.to.disabled || f.to.readOnly) { await closeEntryBox(); throw new Error('PSOhub won\'t let its times change (approved or locked)'); }
+      job.step = 'Setting ' + pad2(Math.floor(want / 60)) + ':' + pad2(want % 60) + ' to ' + pad2(Math.floor(wantEnd / 60)) + ':' + pad2(wantEnd % 60);
+      var a = stamp(hint, ymd, want), b = stamp(hint, ymd, wantEnd);
+      f.from.focus(); setNative(f.from, a); f.from.blur(); f.from.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      await sleep(350);
+      f = stampInputs(entryBox() || d);
+      f.to.focus(); setNative(f.to, b); f.to.blur(); f.to.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      await sleep(350);
+      var box = entryBox();
+      f = box ? stampInputs(box) : f;
+      var good = await waitUntil(function () {
+        var g = stampInputs(entryBox() || d);
+        return readStamp(g.from.value) === want && readStamp(g.to.value) === wantEnd &&
+          (!g.total || Math.abs(parseHoursJs(String(g.total.value).replace(/h/i, '')) - it.hours) < 0.01);
+      }, 2500);
+      if (!good) {
+        var g2 = stampInputs(entryBox() || d);
+        await closeEntryBox();
+        throw new Error('PSOhub didn\'t take the times (it shows ' + (g2.from && g2.from.value) + ' to ' + (g2.to && g2.to.value) + ')');
+      }
+      var save = within(entryBox() || d, 'button', /^Save$/)[0];
+      if (!save || buttonOff(save)) { await closeEntryBox(); throw new Error('PSOhub\'s edit box has no Save button for it'); }
+      clickEl(save);
+      var shut = await waitUntil(function () { return !entryBox(); }, 8000);
+      if (!shut) { await closeEntryBox(); throw new Error('PSOhub kept its edit box open'); }
+      await settleNet(3000);
+      await waitUntil(function () { return calEntries().some(function (e) { return e.day === it.day && e.start === want; }); }, 5000);
+      return { start: want, end: wantEnd, same: false };
+    }
+    throw new Error('PSOhub\'s calendar shows no entry for that line on that day');
+  }
+
   /* Jobs run in the page; the app checks jobStatus() until done. */
   var job = { id: 0, done: true, step: '', result: null, error: '' };
   var JOBS = {
@@ -1218,6 +1397,46 @@
       if (!gone) { close(); throw new Error('PSOhub didn\'t take the description'); }
       await settleNet(2500);
       return { ok: true };
+    }    ,
+    /* {monday, items: [{row, day, code, project, hours, start}], days, expect}: sets each entry's start and end
+       in PSOhub's Calendar view, then reads every entry's times back. Only those boxes are saved. */
+    times: async function (a) {
+      var items = a.items || [];
+      var days = a.days || [0, 1, 2, 3, 4, 5, 6];
+      var weekend = items.some(function (x) { return x.day >= 5; }) || days.some(function (d) { return d >= 5; });
+      var label = weekLabel();
+      var mon = a.monday ? new Date(a.monday + 'T00:00:00Z') : weekMonday(label);
+      if (!mon || isNaN(mon.getTime())) throw new Error('The week shown in PSOhub has no date');
+      job.step = 'Opening PSOhub\'s calendar';
+      var set = [];
+      try {
+        await showCalendar(weekend);
+        if (label && weekLabel() && weekLabel() !== label) throw new Error('PSOhub\'s calendar opened another week');
+        await waitUntil(function () { return calEntries().length >= (a.expect || 0); }, 6000);
+        for (var i = 0; i < items.length; i++) {
+          if (job.stop) break;
+          var it = items[i];
+          var dt = new Date(mon.getTime()); dt.setUTCDate(dt.getUTCDate() + it.day);
+          var ymd = [dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate()];
+          job.step = 'Times ' + (i + 1) + ' of ' + items.length;
+          try {
+            var r = await setOneTime(it, ymd);
+            set.push({ row: it.row, day: it.day, ok: true, start: r.start, end: r.end, same: !!r.same });
+          } catch (e) {
+            await closeEntryBox();
+            if (job.stop) break;
+            set.push({ row: it.row, day: it.day, ok: false, why: (e && e.message) || String(e) });
+          }
+        }
+        job.step = 'Reading PSOhub\'s times';
+        await settleNet(2500);
+        var entries = calEntries().filter(function (e) { return days.indexOf(e.day) >= 0; }).map(plainEntry);
+      } finally {
+        await closeEntryBox();
+        job.step = 'Back to the week';
+        await showList();
+      }
+      return { set: set, entries: entries, stopped: !!job.stop };
     }
   };
   function startJob(name, argsJson) {
@@ -1232,13 +1451,13 @@
       .catch(function (e) {
         mine.error = (e && e.message) || String(e);
         /* Leave nothing half-filled: close the form without creating. */
-        cancelForm().then(function () { mine.done = true; }, function () { mine.done = true; });
+        cancelForm().then(closeEntryBox).then(function () { mine.done = true; }, function () { mine.done = true; });
       });
     return 'started:' + job.id;
   }
 
   window.__pso = {
-    v: 7,
+    v: 8,
     state: function () { return JSON.stringify(readState()); },
     stopJob: function () { if (!job.done) job.stop = true; return 'ok'; },
 

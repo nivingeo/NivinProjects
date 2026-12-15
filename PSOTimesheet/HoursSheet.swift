@@ -80,8 +80,7 @@ struct HoursSheet: View {
                         }
                     }
                 } footer: {
-                    Text(useTimes ? "PSOhub gets the hours. The times stay on this phone so you can see them later."
-                                  : (req.footer ?? "Nothing goes to PSOhub until you tap Save."))
+                    Text(useTimes ? timesNote : (req.footer ?? "Nothing goes to PSOhub until you tap Save."))
                 }
                 if let problem {
                     Section { Text(problem).foregroundStyle(.red) }
@@ -141,6 +140,14 @@ struct HoursSheet: View {
                 .disabled(locked(d))
             }
         }
+    }
+
+    /// What Save does with the times. PSOhub has no break, so an entry with one ends earlier there.
+    var timesNote: String {
+        let t = times
+        guard t.breakMin > 0, t.hours > 0 else { return "Save sends these times to PSOhub's calendar, along with the hours." }
+        let end = t.start + Int((t.hours * 60).rounded())
+        return "Save sends the start time and hours to PSOhub's calendar. PSOhub has no break, so there it ends at \(DateUtil.clock(end))."
     }
 
     var times: Times {
