@@ -1302,6 +1302,8 @@ final class AppModel: ObservableObject {
         }
         func finish(_ note: String?) async {
             await refresh("Loading the week…")
+            // A pull you ask for also reads the shown week's descriptions from PSOhub.
+            if !auto && !(note?.hasPrefix("Stopped") ?? false), let ns = state { await readWeekDescs(ns) }
             let newProjects = catalog.projectCount - projectsBefore, newLines = catalog.lineCount - linesBefore
             if note != nil && auto { toast("Some of PSOhub's lists didn't answer at sign-in. Pull everything (menu ⋯) reads just those.") }
             else if let note { say("Lists from PSOhub", note) }
@@ -1390,6 +1392,39 @@ final class AppModel: ObservableObject {
     }
 
     /// Opens each week of the shown month in turn so the calendar can show its hours.
+    /// Reads the description PSOhub holds for every entry with hours on the shown week, from PSOhub's own
+    /// Edit description boxes (PSOhub's week grid doesn't show the text), and keeps it on the phone. A description
+    /// changed on the phone and not yet saved stays as it is. Returns how many were read, -1 when PSOhub didn't
+    /// answer, or -2 when you tapped Stop.
+    @discardableResult
+    func readWeekDescs(_ s: PageState) async -> Int {
+        guard let mon = s.weekMonday else { return 0 }
+        var want: [(row: Int, day: Int, project: String, task: String)] = []
+        for g in s.groups { for l in g.lines where l.row >= 0 {
+            for (d, c) in l.days.enumerated() where c.hours > 0 { want.append((l.row, d, s.projectOf(l), l.task)) }
+        } }
+        if want.isEmpty { return 0 }
+        let items: [[String: Any]] = want.map { ["row": $0.row, "day": $0.day, "task": String($0.task.split(separator: " ").first ?? "")] }
+        guard let res = await runJob("weekDescs", ["items": items], timeout: 4 * 60,
+                                     title: "Reading descriptions from PSOhub (\(s.weekLabel))…", canStop: true, retries: 2) else { return -1 }
+        switch res {
+        case .failure(let e):
+            toast("Descriptions for \(s.weekLabel) didn't load: \(e.message)")
+            return -1
+        case .success(let r):
+            let got = (r["descs"] as? [[String: Any]]) ?? []
+            var n = 0
+            for (i, o) in got.enumerated() where i < want.count {
+                guard let text = o["text"] as? String else { continue }
+                let w = want[i]
+                descLog.fromPso(mon, w.project, w.task, w.day, text)
+                n += 1
+            }
+            if let cur = state { render(cur) }
+            return r.bool("stopped") ? -2 : n
+        }
+    }
+
     func loadMonth() {
         guard let s = state, let back = s.mondayDate else { return }
         let cal = DateUtil.cal
@@ -1400,10 +1435,17 @@ final class AppModel: ObservableObject {
         while w <= last { weeks.append(w); w = DateUtil.addDays(w, 7) }
         let keep = month
         Task {
-            for wk in weeks { if await goToWeek(wk) == nil { return } }
+            var read = 0
+            for wk in weeks {
+                guard let ns = await goToWeek(wk) else { return }
+                let n = await readWeekDescs(ns)
+                if n >= 0 { read += n }
+                if n == -2 { break }
+            }
             _ = await goToWeek(back)
             month = keep
             mode = .month
+            toast("Loaded \(weeks.count) weeks from PSOhub, with \(read) \(plural(read, "description", "descriptions")).")
         }
     }
 

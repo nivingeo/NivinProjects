@@ -6,7 +6,7 @@
      they can never disagree. When they did (1.9.14), every call from the app
      installed the bridge again, which threw away the running job, and the app
      got an empty answer. */
-  var VERSION = 13;
+  var VERSION = 14;
   /* Watches PSOhub's own requests to its server. It counts them, so the app can
      tell when a list has finished loading, and keeps the last few list answers
      in this page's memory only, so the app can learn how PSOhub asks for a list
@@ -1547,6 +1547,33 @@
       if (!gone) { o.close(); throw new Error('PSOhub didn\'t take the description'); }
       await settleNet(2500);
       return { ok: true };
+    },
+    /* {items: [{row, day, task}]}: reads the description PSOhub holds for each entry, from the week grid's
+       Edit description box, because the grid's own button doesn't show the text. Nothing is saved: each box
+       is closed with Cancel. text is null where the box couldn't be read. */
+    weekDescs: async function (a) {
+      var items = a.items || [];
+      var label = weekLabel();
+      var out = items.map(function (it) { return { row: it.row, day: it.day, text: null }; });
+      await showList();
+      for (var i = 0; i < items.length; i++) {
+        if (job.stop) break;
+        job.step = 'Reading description ' + (i + 1) + ' of ' + items.length;
+        try {
+          var r = rows()[items[i].row];
+          if (items[i].task && (!r || textOf(cellsOf(r)[0] || r).indexOf(items[i].task) < 0)) throw new Error('The lines on the week have moved');
+          var o = await openDescDialog(items[i].row, items[i].day);
+          out[i].text = T(o.ta.value);
+          o.close();
+          await waitUntil(function () { return !descDialog(); }, 5000);
+          await sleep(250);
+        } catch (e) {
+          out[i].why = (e && e.message) || String(e);
+          var dd = descDialog(); if (dd) { var c = within(dd, 'button', /^Cancel$/)[0]; if (c) clickEl(c); }
+        }
+      }
+      if (label && weekLabel() && weekLabel() !== label) throw new Error('PSOhub moved to another week while reading descriptions');
+      return { descs: out, label: label, stopped: !!job.stop };
     },
     /* {monday, items: [{row, day, code, project, hours}], days, expect}: reads back what PSOhub holds as each
        entry's description, both in the week's Edit description box and in the calendar's Edit registration box.

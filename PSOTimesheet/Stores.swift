@@ -375,6 +375,13 @@ final class DescLog {
         defaults.removeObject(forKey: "desc.d|" + k)
         defaults.removeObject(forKey: "desc.o|" + k)
     }
+    /// Keeps what PSOhub holds as the description, unless the phone has an unsaved change for it. Empty forgets it.
+    func fromPso(_ m: String, _ p: String, _ t: String, _ d: Int, _ text: String) {
+        if isDirty(m, p, t, d) { return }
+        let k = key(m, p, t, d)
+        let v = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.isEmpty { defaults.removeObject(forKey: "desc.t|" + k) } else { defaults.set(v, forKey: "desc.t|" + k) }
+    }
     func sent(_ m: String, _ p: String, _ t: String, _ d: Int) {
         let k = key(m, p, t, d)
         defaults.removeObject(forKey: "desc.d|" + k)
