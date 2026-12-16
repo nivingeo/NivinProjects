@@ -44,6 +44,9 @@ jobs:
           cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
           (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/PSOTimesheet-unsigned.ipa" Payload)
           ls -l PSOTimesheet-unsigned.ipa
+          # Gmail refuses a zip that holds any of these file types, even deep inside the IPA.
+          BAD=$(cd "$RUNNER_TEMP/ipa" && find Payload -type f | grep -Ei '\.(ade|adp|apk|appx|appxbundle|bat|cab|chm|cmd|com|cpl|diagcab|diagcfg|diagpkg|dll|dmg|ex|ex_|exe|hta|img|ins|iso|isp|jar|jnlp|js|jse|lib|lnk|mde|mjs|msc|msi|msix|msixbundle|msp|mst|nsh|pif|ps1|scr|sct|shb|sys|vb|vbe|vbs|vhd|vxd|wsc|wsf|wsh|xll)$' || true)
+          if [ -n "$BAD" ]; then echo "Files Gmail would block: $BAD"; exit 1; fi
           /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Info.plist"
       - name: Keep the IPA
         uses: actions/upload-artifact@v4

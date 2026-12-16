@@ -22,7 +22,9 @@ final class PsoBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
         cfg.defaultWebpagePreferences.preferredContentMode = .desktop
         web = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 860), configuration: cfg)
         web.customUserAgent = PsoBridge.desktopAgent
-        let url = Bundle.main.url(forResource: "pso", withExtension: "js")
+        // Kept as pso.txt, not pso.js: Gmail turns away any zip that holds a .js file anywhere inside it,
+        // so with a .js in the app the iPhone zip couldn't be emailed. The content is the same script.
+        let url = Bundle.main.url(forResource: "pso", withExtension: "txt")
         script = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
         version = PsoBridge.version(of: script)
         super.init()
