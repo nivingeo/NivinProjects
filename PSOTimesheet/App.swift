@@ -128,6 +128,7 @@ struct SheetHost: View {
         case .typeEntry(let t): TypeEntrySheet(text: t)
         case .pick(let p): SearchPickView(title: p.title, items: p.items) { i in p.pick(i) }
         case .voice(let d): VoiceResultSheet(start: d)
+        case .undo: UndoSheet()
         }
     }
 }

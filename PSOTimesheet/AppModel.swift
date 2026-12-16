@@ -47,6 +47,7 @@ enum Sheet: Identifiable {
     case typeEntry(String)
     case pick(PickList)
     case voice(VoiceDraft)
+    case undo
 
     var id: String {
         switch self {
@@ -58,6 +59,7 @@ enum Sheet: Identifiable {
         case .typeEntry: return "type"
         case .pick(let p): return "pick" + p.id.uuidString
         case .voice(let d): return "voice" + d.id.uuidString
+        case .undo: return "undo"
         }
     }
 }
@@ -83,6 +85,7 @@ final class AppModel: ObservableObject {
     let descLog = DescLog()
     let meetings = Meetings()
     let dictation = Dictation()
+    let weeks = WeekStore()
 
     @Published var screen: Screen = .busy("Opening PSOhub…")
     @Published var state: PageState?
@@ -94,7 +97,19 @@ final class AppModel: ObservableObject {
     @Published var showAllReuse = false
     @Published var mode: ViewMode = .week
     @Published var month = DateUtil.startOfDay(Date())
-    @Published var sheet: Sheet?
+    @Published var sheet: Sheet? {
+        didSet {
+            // Sheets that change hours can't open on a read-only week or a copy kept on the phone.
+            guard let sh = sheet else { return }
+            switch sh {
+            case .addTime, .hours, .addLine, .meetings, .typeEntry, .voice:
+                if !canEdit() { sheet = nil }
+            default: break
+            }
+        }
+    }
+    /// The week shown is the copy kept on the phone, and PSOhub is still loading it.
+    @Published var loadingCopy = false
     @Published var alert: AppAlert?
     @Published var toastText: String?
     @Published var jobTitle: String?
@@ -191,7 +206,12 @@ final class AppModel: ObservableObject {
     }
 
     func openTimesheet() async {
-        screen = .busy("Opening your timesheet…")
+        if state == nil, let copy = weeks.get(DateUtil.dayString(DateUtil.mondayOf(Date()))) {
+            loadingCopy = true
+            render(copy)
+        } else if !loadingCopy || state == nil {
+            screen = .busy("Opening your timesheet…")
+        }
         var tries = 0
         _ = await bridge.openTimesheets()
         let (s, ok) = await bridge.waitFor(45, until: { $0.gridReady }, tick: { [weak self] s, elapsed in
@@ -212,8 +232,15 @@ final class AppModel: ObservableObject {
                 if !jobRunning && showingWeek { await syncAll(auto: true) }
             }
         } else if s?.login == true {
+            loadingCopy = false
             screen = .login("You were signed out. Please sign in again.")
+        } else if let copy = weeks.get(state?.weekMonday ?? DateUtil.dayString(DateUtil.mondayOf(Date()))) {
+            // PSOhub couldn't be reached: show the copy kept on the phone. ⟳ tries again.
+            loadingCopy = false
+            if let cur = state, cur.fromPhone > 0 { render(cur) } else { render(copy) }
+            toast("PSOhub couldn't be reached. This is the copy kept on this phone.")
         } else {
+            loadingCopy = false
             screen = .problem("Your timesheet didn't open. You can open it yourself on PSOhub's page and come back.",
                               retry: { [weak self] in Task { await self?.openTimesheet() } },
                               showPage: { [weak self] in
@@ -223,16 +250,22 @@ final class AppModel: ObservableObject {
     }
 
     func refresh(_ message: String? = nil) async {
-        screen = .busy(message ?? "Loading the week…")
+        if let s = state, s.fromPhone > 0 { loadingCopy = true; render(s) } else { screen = .busy(message ?? "Loading the week…") }
         _ = await bridge.openTimesheets()
         let (s, ok) = await bridge.waitFor(30, until: { $0.gridReady })
         if ok, let s { reloadDrafts = true; render(s) } else { await openTimesheet() }
     }
 
     func changeWeek(_ dir: Int) {
+        if loadingCopy { toast("PSOhub is still loading the week. One moment."); return }
         Task {
             let old = state?.weekLabel ?? ""
-            screen = .busy(dir < 0 ? "Previous week…" : "Next week…")
+            if let mon = state?.mondayDate, let copy = weeks.get(DateUtil.dayString(DateUtil.addDays(mon, 7 * dir))) {
+                loadingCopy = true
+                render(copy)
+            } else {
+                screen = .busy(dir < 0 ? "Previous week…" : "Next week…")
+            }
             guard await bridge.week(dir) == "ok" else { await refresh(); return }
             let (s, ok) = await bridge.waitFor(30, until: { $0.gridReady && $0.weekLabel != old })
             if ok, let s { reloadDrafts = true; render(s) } else { await refresh() }
@@ -241,6 +274,7 @@ final class AppModel: ObservableObject {
 
     /// Opens the week starting `target`, one step at a time.
     func goToWeek(_ target: Date) async -> PageState? {
+        if loadingCopy { toast("PSOhub is still loading the week. One moment."); return nil }
         screen = .busy("Opening the week of \(DateUtil.format(target, "d MMMM"))…")
         var steps = 0
         var cur = state
@@ -304,6 +338,7 @@ final class AppModel: ObservableObject {
     }
 
     func pressThenWeb(_ name: String, _ hint: String) {
+        guard canEdit() else { return }
         Task {
             guard await bridge.press(name) == "ok" else { toast("PSOhub doesn't show that button on this week."); return }
             showWeb(hint) { [weak self] in Task { await self?.refresh() } }
@@ -379,6 +414,7 @@ final class AppModel: ObservableObject {
 
     /// Puts the phone's changes on the week, keeps them on the phone and shows the week.
     func render(_ input: PageState) {
+        if input.fromPhone == 0 { loadingCopy = false; weeks.put(pageOnly(input)) }
         let s: PageState
         if input.weekMonday != draftsWeek || reloadDrafts || !draftsLoaded {
             draftsWeek = input.weekMonday; reloadDrafts = false; draftsLoaded = true
@@ -410,14 +446,48 @@ final class AppModel: ObservableObject {
     /// Re-draws the week after a change on the phone.
     func redraw() { if let s = state { render(s) } }
 
-    var unsavedCount: Int {
-        let descs = dirtyDescs()
-        let newLines = pending.filter { p in let r = rowOf(p); return !edits.keys.contains { $0.row == r } }.count
-        let descN = descs.filter { !edits.keys.contains(CellKey(row: $0.0.row, day: $0.1)) }.count
-        let timeN = timesDirty().filter { l, d in
-            edits[CellKey(row: l.row, day: d)] == nil && !descs.contains { $0.0.row == l.row && $0.1 == d }
-        }.count
-        return edits.count + newLines + descN + timeN
+    var unsavedCount: Int { unsavedItems().count }
+
+    /// One change kept on the phone, for the Undo all list. Counted the same way as Save counts them.
+    struct Unsaved: Identifiable {
+        enum Kind { case hours, newLine, desc, times }
+        let row: Int
+        let day: Int?
+        let kind: Kind
+        var id: String { "\(row)|\(day ?? -1)|\(kind)" }
+    }
+
+    func unsavedItems(_ st: PageState? = nil) -> [Unsaved] {
+        let s = st ?? state
+        var out: [Unsaved] = edits.keys.sorted { ($0.day, $0.row) < ($1.day, $1.row) }.map { Unsaved(row: $0.row, day: $0.day, kind: .hours) }
+        for p in pending { let r = rowOf(p); if !edits.keys.contains(where: { $0.row == r }) { out.append(Unsaved(row: r, day: nil, kind: .newLine)) } }
+        let descs = dirtyDescs(s)
+        for (l, d) in descs where edits[CellKey(row: l.row, day: d)] == nil { out.append(Unsaved(row: l.row, day: d, kind: .desc)) }
+        for (l, d) in timesDirty(s) where edits[CellKey(row: l.row, day: d)] == nil && !descs.contains(where: { $0.0.row == l.row && $0.1 == d }) {
+            out.append(Unsaved(row: l.row, day: d, kind: .times))
+        }
+        return out
+    }
+
+    // MARK: - Read-only weeks
+
+    /// The week shown can't be changed: it's the copy kept on the phone, or a week that is past changing.
+    func viewOnly(_ st: PageState? = nil) -> Bool {
+        guard let s = st ?? state else { return false }
+        return s.fromPhone > 0 || WeekLock.locked(monday: s.weekMonday)
+    }
+
+    /// True when the week shown can be changed; otherwise says why and returns false.
+    @discardableResult
+    func canEdit(_ st: PageState? = nil) -> Bool {
+        guard let s = st ?? state else { return true }
+        if s.fromPhone > 0 {
+            toast(loadingCopy ? "PSOhub is still loading this week. You can change it in a moment."
+                              : "This is the copy kept on this phone. Tap ⟳ to open the week from PSOhub to change it.")
+            return false
+        }
+        if let mon = s.mondayDate, WeekLock.locked(mon) { toast(WeekLock.reason(mon)); return false }
+        return true
     }
 
     func blankLine(_ s: PageState, _ p: PendingLine) -> Line {
@@ -432,7 +502,7 @@ final class AppModel: ObservableObject {
     func dayHours(_ s: PageState, _ d: Int) -> Double { s.lines.reduce(0) { $0 + cellHours($1, d) } }
 
     func setHours(_ l: Line, _ d: Int, _ h: Double) {
-        guard d < l.days.count, !l.days[d].locked else { return }
+        guard d < l.days.count, !l.days[d].locked, !viewOnly() else { return }
         let k = CellKey(row: l.row, day: d)
         if abs(l.days[d].hours - h) < 0.001 { edits.removeValue(forKey: k) } else { edits[k] = h }
     }
@@ -445,6 +515,7 @@ final class AppModel: ObservableObject {
 
     /// Sets the hours on the chosen days and keeps their start and end times on the phone.
     func applyHours(_ s: PageState, _ l: Line, _ days: Set<Int>, _ hours: Double, _ t: Times?) {
+        guard canEdit(s) else { return }
         for day in days {
             setHours(l, day, hours)
             if let mon = s.weekMonday { timeLog.put(mon, s.projectOf(l), l.task, day, hours > 0 ? t : nil) }
@@ -493,6 +564,7 @@ final class AppModel: ObservableObject {
 
     /// Puts entry [r] on day [d] on this phone: same line, hours, times and description. PSOhub gets it at Save.
     func copyEntry(_ s: PageState, _ r: Reuse, _ d: Int) {
+        guard canEdit(s) else { return }
         guard let l = s.lines.first(where: { $0.row == r.line.row && $0.task == r.line.task }) else { return }
         let name = d < s.dayLabels.count ? s.dayLabels[d] : "that day"
         let total = dayHours(s, d) + r.hours
@@ -527,7 +599,7 @@ final class AppModel: ObservableObject {
     }
 
     func putDesc(_ s: PageState, _ project: String, _ l: Line, _ days: [Int], _ text: String) {
-        guard let mon = s.weekMonday else { return }
+        guard let mon = s.weekMonday, !viewOnly(s) else { return }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         for d in days where descOf(s, l, d, project: project).trimmingCharacters(in: .whitespacesAndNewlines) != t {
             descLog.put(mon, project, l.task, d, t)
@@ -592,6 +664,7 @@ final class AppModel: ObservableObject {
     /// Puts a line on this week on the phone only, with its hours if any. PSOhub gets it when Save is tapped.
     func addPendingLine(_ p: PendingLine, _ hours: Double, _ days: Set<Int>, _ t: Times?, quiet: Bool = false, desc: String = "") {
         guard let cur = state else { return }
+        guard canEdit(cur) else { return }
         let on = days.isEmpty ? [selectedDay] : days
         let existing = pending.first { $0.sameAs(p) }
         if existing == nil, let real = matchOnWeek(p, pageOnly(cur), []) {
@@ -619,6 +692,7 @@ final class AppModel: ObservableObject {
     /// this week is deleted whole, with PSOhub's own delete button. An approved line is never deleted.
     func askDeleteLine(_ l: Line, _ chosen: Set<Int>) {
         guard let cur = state else { return }
+        guard canEdit(cur) else { return }
         func dayName(_ d: Int) -> String { d < cur.dayLabels.count ? cur.dayLabels[d] : "day \(d + 1)" }
         if l.approved {
             say("This line can't be deleted", "PSOhub shows \(l.task) as approved, so the app leaves it as it is.")
@@ -756,19 +830,25 @@ final class AppModel: ObservableObject {
 
     func removePending(_ p: PendingLine) {
         guard let cur = state else { return }
+        dropPending(cur, p)
+        render(pageOnly(cur))
+        toast("Removed \(p.title) from this phone.")
+    }
+
+    /// Drops a line added on the phone, with its hours, times, descriptions and the meetings put on it.
+    func dropPending(_ cur: PageState, _ p: PendingLine) {
         let mon = cur.weekMonday
         if let l = cur.lines.first(where: { $0.row == rowOf(p) }), let mon {
             for d in l.days.indices {
                 timeLog.put(mon, cur.projectOf(l), l.task, d, nil)
                 descLog.forget(mon, cur.projectOf(l), l.task, d)
+                for e in meetingsOn(cur, l, d) { meetLog.remove(mon, e.key); meetings.forget(mon, e.key) }
             }
         }
         let keep = draftEntries(cur).filter { $0.line != "new:" + p.id }
         pending.removeAll { $0.id == p.id }
         drafts.save(mon, pending, keep)
         reloadDrafts = true
-        render(pageOnly(cur))
-        toast("Removed \(p.title) from this phone.")
     }
 
     /// The row PSOhub added between two reads of the week.
@@ -872,6 +952,11 @@ final class AppModel: ObservableObject {
         guard let s = state else { return }
         let n = unsavedCount
         if n == 0 { toast("Everything is saved in PSOhub."); return }
+        if s.fromPhone > 0 { canEdit(s); return }
+        if let mon = s.mondayDate, WeekLock.locked(mon) {
+            say("This week is read only", "\(WeekLock.reason(mon)) The changes kept on this phone for it can't go to PSOhub. Tap Undo all to see them and remove them.")
+            return
+        }
         let day = selectedDay
         let dayDescs = dirtyDescs(s, days: [day])
         let dayEdits = edits.keys.filter { $0.day == day }.count
@@ -893,6 +978,7 @@ final class AppModel: ObservableObject {
     /// Adds the phone's new lines to PSOhub, then types in the hours for `days`, all in one go.
     func bulkSave(_ days: Set<Int>) {
         guard let s = state else { return }
+        guard canEdit(s) else { return }
         let whole = days.count >= s.dayLabels.count
         let lines = pending.filter { p in
             let r = rowOf(p)
@@ -1257,27 +1343,125 @@ final class AppModel: ObservableObject {
         return "\(l.map { String($0.task.prefix(40)) } ?? "Line \(key.row + 1)"), \(day)"
     }
 
+    /// Undo all: opens the list of every change on the phone for this week.
     func undoAll() {
-        let n = unsavedCount
-        confirm("Undo all?", "This drops the \(n) \(plural(n, "change", "changes")) kept on this phone for this week. PSOhub isn't touched.",
-                "Undo all", destructive: true) { [weak self] in
-            guard let self, let s = self.state else { return }
-            if let mon = s.weekMonday { for (p, t, d) in self.descLog.dirty(mon) { self.descLog.revert(mon, p, t, d) } }
-            if let mon = s.weekMonday {
-                // Times changed here go back to what PSOhub's calendar last showed.
-                for (l, d) in self.timesDirty(s) where self.edits[CellKey(row: l.row, day: d)] == nil {
-                    self.timeLog.put(mon, s.projectOf(l), l.task, d, self.timeLog.pso(mon, s.projectOf(l), l.task, d))
+        if unsavedCount == 0 { toast("Nothing is waiting on this phone for this week."); return }
+        sheet = .undo
+    }
+
+    /// Puts one entry back the way PSOhub has it: its description and start and end time. Meetings put on it go too
+    /// when they are what made its time differ. Call it after the entry's hours change is dropped.
+    func revertCell(_ s: PageState, _ l: Line, _ d: Int) {
+        guard let mon = s.weekMonday else { return }
+        let p = s.projectOf(l)
+        if descLog.isDirty(mon, p, l.task, d) { descLog.revert(mon, p, l.task, d) }
+        func stillDirty() -> Bool { timesDirty(s, days: [d]).contains { $0.0.row == l.row } }
+        if l.row < 0 { timeLog.put(mon, p, l.task, d, nil) }
+        else if stillDirty() { timeLog.put(mon, p, l.task, d, timeLog.pso(mon, p, l.task, d)) }
+        // Up to 1.9.16 this step was missing: a meeting's time on a line already in PSOhub kept the entry
+        // "changed" for good when PSOhub's calendar had no time for it, so Undo all never got to zero.
+        if l.row < 0 || stillDirty() { for e in meetingsOn(s, l, d) { meetLog.remove(mon, e.key); meetings.forget(mon, e.key) } }
+        if stillDirty(), let w = wantedTimes(s, l, d) { timeLog.putPso(mon, p, l.task, d, w) }
+    }
+
+    /// Drops one change from the phone. PSOhub isn't touched.
+    func discard(_ u: Unsaved) {
+        guard let s = state else { return }
+        guard let d = u.day, u.kind != .newLine else {
+            if let p = pendingAt(u.row) { dropPending(s, p) }
+            render(pageOnly(s))
+            return
+        }
+        edits.removeValue(forKey: CellKey(row: u.row, day: d))
+        if let l = s.lines.first(where: { $0.row == u.row }) { revertCell(s, l, d) }
+        if let p = pendingAt(u.row), !edits.keys.contains(where: { $0.row == u.row }) {
+            dropPending(s, p); render(pageOnly(s)); return
+        }
+        persistDrafts(s)
+        render(s)
+    }
+
+    /// Drops every change kept on the phone for the week: hours, new lines, descriptions, times and the meetings put on them.
+    func undoWeek() {
+        guard let s = state else { return }
+        let mon = s.weekMonday
+        edits.removeAll()
+        if let mon {
+            for p in pending {
+                guard let l = s.lines.first(where: { $0.row == rowOf(p) }) else { continue }
+                for d in l.days.indices {
+                    timeLog.put(mon, s.projectOf(l), l.task, d, nil)
+                    descLog.forget(mon, s.projectOf(l), l.task, d)
+                    for e in meetingsOn(s, l, d) { meetLog.remove(mon, e.key); meetings.forget(mon, e.key) }
                 }
             }
-            if let mon = s.weekMonday {
-                for e in self.meetLog.all(mon) {
-                    guard let k = e.target, let l = self.lineForTarget(s, k) else { continue }
-                    if l.row < 0 || self.edits[CellKey(row: l.row, day: e.day)] != nil { self.meetLog.remove(mon, e.key); self.meetings.forget(mon, e.key) }
-                }
-            }
-            self.edits.removeAll()
-            self.pending.removeAll()
-            self.render(self.pageOnly(s))
+            for (p, t, d) in descLog.dirty(mon) { descLog.revert(mon, p, t, d) }
+            for l in s.lines where l.row >= 0 { for d in l.days.indices { revertCell(s, l, d) } }
+        }
+        pending.removeAll()
+        drafts.save(mon, [], [])
+        reloadDrafts = true
+        render(pageOnly(s))
+    }
+
+    /// What an unsaved change is, in words: the line, the day and project, and what changed.
+    func unsavedText(_ s: PageState, _ u: Unsaved) -> (title: String, sub: String, what: String) {
+        let l = s.lines.first { $0.row == u.row }
+        let p = pendingAt(u.row)
+        let title = (l?.task).flatMap { $0.isEmpty ? nil : $0 } ?? p?.title ?? "Line"
+        let head = l.map { s.projectOf($0) } ?? p?.title ?? ""
+        let day: String? = u.day.map { d in s.mondayDate.map { DateUtil.format(DateUtil.addDays($0, d), "EEE d MMM") } ?? (d < s.dayLabels.count ? s.dayLabels[d] : "") }
+        let what: String
+        switch u.kind {
+        case .hours:
+            let h = edits[CellKey(row: u.row, day: u.day ?? 0)] ?? 0
+            let was = (l.flatMap { (u.day ?? 0) < $0.days.count ? $0.days[u.day ?? 0].hours : nil }) ?? 0
+            if h <= 0 { what = "Hours removed (\(shortHours(was)) h in PSOhub)" }
+            else if u.row < 0 || was <= 0 { what = "\(shortHours(h)) h added" }
+            else { what = "\(shortHours(was)) h changed to \(shortHours(h)) h" }
+        case .newLine: what = "New line, no hours yet"
+        case .desc: what = "Description changed"
+        case .times:
+            if let l, let w = wantedTimes(s, l, u.day ?? 0) { what = "Start and end set to \(DateUtil.clock(w.start)) to \(DateUtil.clock(w.end))" }
+            else { what = "Start and end time changed" }
+        }
+        return (title, [day ?? "", head].filter { !$0.isEmpty }.joined(separator: " · "), what)
+    }
+
+    // MARK: - Reset app
+
+    func resetApp() {
+        let waiting = !drafts.weeks().isEmpty || unsavedCount > 0
+        confirm("Reset app?",
+                "This removes everything the app keeps on this phone: your saved email and password, the lists from PSOhub, the copies of weeks, start and end times, descriptions, meetings and reminder settings."
+                + (waiting ? " Changes not saved to PSOhub yet are lost too." : "")
+                + "\n\nThe app stays on the phone. You sign in again after this. Nothing in PSOhub changes.",
+                "Reset app", destructive: true) { [weak self] in self?.wipeEverything() }
+    }
+
+    func wipeEverything() {
+        bridge.cancelWaits()
+        if jobRunning { bridge.stopJob() }
+        sheet = nil
+        Reminders.cancelAll()
+        Wipe.everything()
+        catalog.clear()
+        triedAutoLogin = true
+        pulledThisLaunch = false
+        edits.removeAll()
+        pending.removeAll()
+        draftsLoaded = false
+        draftsWeek = nil
+        shownWeek = nil
+        loadingCopy = false
+        state = nil
+        screen = .login(nil)
+        Task {
+            self.bridge.stopLoading()
+            await self.bridge.clearSession()
+            self.bridge.load()
+            Reminders.schedule()
+            self.toast("The app was reset. Sign in to start again.")
         }
     }
 
@@ -1505,6 +1689,7 @@ final class AppModel: ObservableObject {
         if hours == nil, let a = entry.start, let b = entry.end, b > a { hours = ((b - a) * 100).rounded() / 100 }
         let draft = VoiceDraft(heard: entry.heard.isEmpty ? text : entry.heard, date: entry.date.map { DateUtil.startOfDay($0) },
                                task: nil, group: nil, start: entry.start, end: entry.end, hours: hours)
+        if let date = draft.date, WeekLock.locked(date) { say("That week is read only", WeekLock.reason(date)); return }
         mode = .week
         guard let date = draft.date else {
             if let s = state { matchVoice(draft, entry, pick, s) }
@@ -1534,6 +1719,7 @@ final class AppModel: ObservableObject {
 
     /// Finds the line only when it's clear; otherwise it stays blank for the person to choose.
     func matchVoice(_ d: VoiceDraft, _ entry: VoiceParser.Entry, _ pick: AiParser.Candidate?, _ s: PageState) {
+        guard canEdit(s) else { return }
         if d.date != nil && voiceDay(d, s) == nil {
             say("That day isn't shown", "PSOhub shows \(s.dayLabels.first ?? "") to \(s.dayLabels.last ?? "") here. For weekend hours, switch to Full Week in Open PSOhub.")
             return
@@ -1775,6 +1961,7 @@ final class AppModel: ObservableObject {
     /// Gives a waiting meeting its line: its hours go on that line and day, ready to save.
     func assignMeeting(_ e: MeetEntry, _ k: String) {
         guard let cur = state else { return }
+        guard canEdit(cur) else { return }
         ensureTargetLine(cur, k)
         render(cur)
         guard let s = state else { return }
@@ -1817,6 +2004,7 @@ final class AppModel: ObservableObject {
     /// to that line; one without waits on the week for the person to choose.
     func addMeetings(_ pick: [Meeting], _ targetOf: [String: String]) {
         guard let cur = state, let mon = cur.mondayDate, let week = cur.weekMonday else { return }
+        guard canEdit(cur) else { return }
         for m in pick { if let k = targetOf[m.key] { ensureTargetLine(cur, k) } }
         render(cur)
         guard let s = state else { return }
@@ -1869,7 +2057,7 @@ final class AppModel: ObservableObject {
 
     func becameActive() {
         Reminders.schedule()
-        guard state != nil, showingWeek, !jobRunning, !dictation.listening, !webMode, sheet == nil,
+        guard state != nil, showingWeek, !loadingCopy, !jobRunning, !dictation.listening, !webMode, sheet == nil,
               Date().timeIntervalSince(lastLoad) > 5 * 60 else { return }
         Task { await refresh("Getting the latest from PSOhub…") }
     }
@@ -1879,6 +2067,7 @@ final class AppModel: ObservableObject {
     /// The hours sheet for a line on the week, on `days`.
     func editHours(_ l: Line, days: Set<Int>? = nil) {
         guard let s = state else { return }
+        guard canEdit(s) else { return }
         let on = days ?? [selectedDay]
         let first = on.min() ?? selectedDay
         sheet = .hours(HoursRequest(
@@ -1899,6 +2088,7 @@ final class AppModel: ObservableObject {
     /// The hours sheet for a line that isn't on the week yet. Done puts it on the week on this phone.
     func takeNew(_ p: PendingLine) {
         guard let s = state else { return }
+        guard canEdit(s) else { return }
         if let real = matchOnWeek(p, pageOnly(s), []) { editHours(real); return }
         if let e = pending.first(where: { $0.sameAs(p) }), let l = s.lines.first(where: { $0.row == rowOf(e) }) { editHours(l); return }
         sheet = .hours(HoursRequest(

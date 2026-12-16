@@ -43,6 +43,8 @@ struct PageState {
     var total = ""
     var groups: [LineGroup] = []
     var loginError = ""
+    /// When this is a copy kept on the phone: the time it was read from PSOhub. 0 for a fresh read.
+    var fromPhone: Double = 0
 
     var lines: [Line] { groups.flatMap { $0.lines } }
 
@@ -85,6 +87,21 @@ struct PageState {
             s.groups.append(LineGroup(title: g.str("title"), lines: lines))
         }
         return s
+    }
+
+    /// The week in the same shape `parse` reads, to keep a copy on the phone.
+    func toJson() -> [String: Any] {
+        var o: [String: Any] = ["url": url, "login": login, "app": app, "timesheet": timesheet, "list": list,
+                                "dialog": dialog, "noLines": noLines, "weekTitle": weekTitle, "weekLabel": weekLabel,
+                                "dayLabels": dayLabels, "total": total, "loginError": loginError]
+        if let weekMonday { o["weekMonday"] = weekMonday }
+        o["groups"] = groups.map { g -> [String: Any] in
+            ["title": g.title, "lines": g.lines.map { l -> [String: Any] in
+                ["row": l.row, "task": l.task, "role": l.role, "total": l.total, "approved": l.approved, "canDelete": l.canDelete,
+                 "days": l.days.map { ["value": $0.value, "locked": $0.locked, "desc": $0.desc] }]
+            }]
+        }
+        return o
     }
 }
 

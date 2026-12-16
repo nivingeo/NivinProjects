@@ -67,6 +67,13 @@ final class Catalog {
         reindex()
     }
 
+    /// Forgets every list read from PSOhub, for Reset app.
+    func clear() {
+        items = []
+        projectsRead = []
+        reindex()
+    }
+
     private func key(_ tab: String, _ customer: String) -> String { tab + "|" + customer }
 
     private func markProjectsRead(_ keys: [String], replace: Bool = false) {
@@ -251,6 +258,16 @@ final class Drafts {
             DraftEntry(line: $0.str("line"), day: $0.int("day"), hours: ($0["hours"] as? Double) ?? ($0["hours"] as? NSNumber)?.doubleValue ?? 0)
         }
         return (lines, entries)
+    }
+
+    /// The weeks that have changes kept on the phone.
+    func weeks() -> [String] {
+        defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("draft|") }
+            .filter { k in
+                guard let o = jsonObject(defaults.string(forKey: k)) else { return false }
+                return !((o["lines"] as? [Any]) ?? []).isEmpty || !((o["entries"] as? [Any]) ?? []).isEmpty
+            }
+            .map { String($0.dropFirst(6)) }
     }
 
     func save(_ week: String?, _ lines: [PendingLine], _ entries: [DraftEntry]) {
@@ -484,5 +501,74 @@ enum DescCheck {
     /// What PSOhub shows instead of `want`, for the message.
     static func other(_ want: String, _ seen: [String?]) -> String {
         seen.compactMap { $0 }.map(plain).first { $0 != plain(want) } ?? ""
+    }
+}
+
+/// Which weeks can still be changed. This week and later weeks can. Last week can until the end of
+/// Monday of this week. Every week before that is read only.
+enum WeekLock {
+    /// Today's date. Tests can set a fixed day here.
+    static var clock: () -> Date = { Date() }
+
+    static func locked(_ anyDayOfWeek: Date, today: Date? = nil) -> Bool {
+        let now = DateUtil.startOfDay(today ?? clock())
+        let thisMon = DateUtil.mondayOf(now)
+        let m = DateUtil.mondayOf(anyDayOfWeek)
+        let back = DateUtil.daysBetween(m, thisMon)
+        if back <= 0 { return false }
+        if back == 7 { return DateUtil.daysBetween(thisMon, now) > 0 }
+        return true
+    }
+
+    static func locked(monday: String?) -> Bool {
+        guard let monday, let d = DateUtil.parseDay(monday) else { return false }
+        return locked(d)
+    }
+
+    /// Why the week can't be changed, for the screen.
+    static func reason(_ anyDayOfWeek: Date) -> String {
+        let thisMon = DateUtil.mondayOf(DateUtil.startOfDay(clock()))
+        if DateUtil.daysBetween(DateUtil.mondayOf(anyDayOfWeek), thisMon) == 7 {
+            return "Last week could be changed until the end of Monday \(DateUtil.format(thisMon, "d MMMM")). It's read only now."
+        }
+        return "Weeks before last week are read only."
+    }
+}
+
+/// A copy of every week read from PSOhub, kept on the phone for good (until Reset app), so a week shows
+/// straight away while PSOhub loads, and still shows when PSOhub can't be reached.
+final class WeekStore {
+    func put(_ s: PageState) {
+        guard let mon = s.weekMonday, s.gridReady, s.fromPhone == 0 else { return }
+        defaults.set(jsonString(s.toJson()), forKey: "week.w|" + mon)
+        defaults.set(Date().timeIntervalSince1970, forKey: "week.t|" + mon)
+    }
+
+    func get(_ monday: String?) -> PageState? {
+        guard let monday, let json = defaults.string(forKey: "week.w|" + monday), var s = PageState.parse(json) else { return nil }
+        s.fromPhone = max(defaults.double(forKey: "week.t|" + monday), 1)
+        return s
+    }
+}
+
+/// Reset app: removes everything the app keeps on the phone. The app itself stays.
+enum Wipe {
+    static func everything() {
+        if let id = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: id) }
+        for k in defaults.dictionaryRepresentation().keys { defaults.removeObject(forKey: k) }
+        defaults.synchronize()
+        Keychain.set(nil, for: "pw")
+        Keychain.set(nil, for: "claude")
+        let fm = FileManager.default
+        for dir in [FileManager.SearchPathDirectory.applicationSupportDirectory, .cachesDirectory, .documentDirectory] {
+            guard let url = fm.urls(for: dir, in: .userDomainMask).first,
+                  let items = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) else { continue }
+            for f in items { try? fm.removeItem(at: f) }
+        }
+        if let items = try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil) {
+            for f in items { try? fm.removeItem(at: f) }
+        }
+        URLCache.shared.removeAllCachedResponses()
+        HTTPCookieStorage.shared.removeCookies(since: .distantPast)
     }
 }

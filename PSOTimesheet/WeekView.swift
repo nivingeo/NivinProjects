@@ -53,6 +53,7 @@ struct WeekView: View {
                 Divider()
                 Button { model.sheet = .settings } label: { Label("Settings", systemImage: "gearshape") }
                 Button(role: .destructive) { model.signOut() } label: { Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right") }
+                Button(role: .destructive) { model.resetApp() } label: { Label("Reset app", systemImage: "arrow.counterclockwise.circle") }
             } label: {
                 Image(systemName: "ellipsis.circle").font(.title2).foregroundStyle(.white).padding(8)
             }
@@ -61,7 +62,41 @@ struct WeekView: View {
         .background(Theme.teal.ignoresSafeArea(edges: .top))
     }
 
-    var bottomBar: some View {
+    @ViewBuilder var bottomBar: some View {
+        if let s = model.state, model.viewOnly(s) { readOnlyBar(s) } else { editBar }
+    }
+
+    /// The bar on a week that can't be changed: one big button, plus Changes when some wait on the phone.
+    func readOnlyBar(_ s: PageState) -> some View {
+        let n = model.unsavedCount
+        return HStack(spacing: 10) {
+            if s.fromPhone > 0 && model.loadingCopy {
+                Text("Loading from PSOhub…").font(.headline).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).padding(.vertical, 14)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Theme.muted.opacity(0.6)))
+            } else if s.fromPhone > 0 {
+                Button { Task { await model.refresh() } } label: {
+                    Label("Open from PSOhub", systemImage: "arrow.clockwise").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent).tint(Theme.teal)
+            } else {
+                Button { _ = model.canEdit(s) } label: {
+                    Label("Read only", systemImage: "lock.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered).tint(Theme.muted)
+            }
+            if n > 0 && s.fromPhone == 0 {
+                Button { model.undoAll() } label: {
+                    Text("Changes \(n)").font(.headline).padding(.vertical, 8).padding(.horizontal, 6)
+                }
+                .buttonStyle(.borderedProminent).tint(Theme.accent)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Color.white.shadow(color: .black.opacity(0.06), radius: 6, y: -2).ignoresSafeArea(edges: .bottom))
+    }
+
+    var editBar: some View {
         let n = model.unsavedCount
         return HStack(spacing: 10) {
             Image(systemName: pressing ? "mic.fill" : "mic")
@@ -130,6 +165,7 @@ struct WeekBody: View {
                 }
                 .tint(Theme.teal)
                 .padding(.horizontal, 16)
+                if model.viewOnly(s) { ReadOnlyNote(s: s) }
                 dayStrip
                 if !s.dayLabels.isEmpty {
                     HStack {
@@ -139,18 +175,23 @@ struct WeekBody: View {
                     }
                     .padding(.horizontal, 16)
                 }
+                let ro = model.viewOnly(s)
                 if lines.isEmpty {
-                    emptyCard
+                    if ro {
+                        Text("No hours on this week").font(.subheadline).foregroundStyle(Theme.muted).padding(20)
+                    } else { emptyCard }
                 } else {
                     VStack(spacing: 8) {
-                        if shown.isEmpty && model.unassigned(s, day).isEmpty {
-                            Text("No hours on this day yet. Tap Add time, hold the mic, or pick a task below.")
+                        if shown.isEmpty && (ro || model.unassigned(s, day).isEmpty) {
+                            Text(ro ? "No hours on this day." : "No hours on this day yet. Tap Add time, hold the mic, or pick a task below.")
                                 .font(.subheadline).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 4)
                         }
                         ForEach(shown) { l in EntryRow(s: s, line: l, day: day) }
-                        UnassignedMeetings(s: s, day: day)
-                        ReuseCard(s: s, day: day)
+                        if !ro {
+                            UnassignedMeetings(s: s, day: day)
+                            ReuseCard(s: s, day: day)
+                        }
                         if !others.isEmpty {
                             if model.showAll || shown.isEmpty {
                                 ForEach(others) { l in EntryRow(s: s, line: l, day: day) }
@@ -162,11 +203,13 @@ struct WeekBody: View {
                     }
                     .padding(.horizontal, 16)
                 }
-                Button { model.sheet = .meetings } label: {
-                    Label("Add meetings from Outlook", systemImage: "calendar.badge.plus").frame(maxWidth: .infinity).padding(.vertical, 6)
+                if !ro {
+                    Button { model.sheet = .meetings } label: {
+                        Label("Add meetings from Outlook", systemImage: "calendar.badge.plus").frame(maxWidth: .infinity).padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered).tint(Theme.teal).padding(.horizontal, 16)
                 }
-                .buttonStyle(.bordered).tint(Theme.teal).padding(.horizontal, 16)
-                if model.unsavedCount > 0 { unsavedBanner }
+                if model.unsavedCount > 0 && s.fromPhone == 0 { unsavedBanner }
                 Spacer(minLength: 20)
             }
             .padding(.top, 4)
@@ -306,7 +349,9 @@ struct EntryRow: View {
     let day: Int
 
     var body: some View {
-        let cell = day < line.days.count ? line.days[day] : DayCell(value: "", locked: true)
+        let raw = day < line.days.count ? line.days[day] : DayCell(value: "", locked: true)
+        let ro = model.viewOnly(s)
+        let cell = ro ? DayCell(value: raw.value, locked: true, desc: raw.desc) : raw
         let h = model.cellHours(line, day)
         let edited = model.edits[CellKey(row: line.row, day: day)] != nil || line.row < 0
         let times = model.timesOf(s, line, day)
@@ -329,7 +374,11 @@ struct EntryRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .onTapGesture { if !cell.locked { model.editHours(line) } }
+            .onTapGesture {
+                if ro { model.canEdit(s) }
+                else if !cell.locked { model.editHours(line) }
+                else { model.toast("PSOhub has locked this entry, so it can't be changed here.") }
+            }
             if cell.locked {
                 Text("🔒 \(shortHours(h)) h").font(.subheadline).foregroundStyle(Theme.muted)
             } else {
@@ -477,6 +526,84 @@ struct UnassignedMeetings: View {
                     model.assignMeeting(e, targets[i].key)
                 }
             }
+        }
+    }
+}
+
+/// The card under the week arrows on a week that can't be changed.
+struct ReadOnlyNote: View {
+    @EnvironmentObject var model: AppModel
+    let s: PageState
+
+    var body: some View {
+        let copy = s.fromPhone > 0
+        let when = DateUtil.format(Date(timeIntervalSince1970: s.fromPhone), "EEE d MMM, h:mm a")
+        let text: String = copy
+            ? "Read from PSOhub \(when). " + (model.loadingCopy ? "Getting the latest from PSOhub now…" : "PSOhub couldn't be reached. Tap ⟳ to try again.")
+            : (s.mondayDate.map { WeekLock.reason($0) } ?? "") + " You can look at it, but not add or change hours."
+        return VStack(alignment: .leading, spacing: 4) {
+            Label(copy ? "Copy kept on this phone" : "Read only", systemImage: copy ? "iphone" : "lock.fill")
+                .font(.subheadline.weight(.bold)).foregroundStyle(Theme.ink)
+            Text(text).font(.footnote).foregroundStyle(Theme.muted)
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Theme.line.opacity(0.5)))
+        .padding(.horizontal, 16)
+    }
+}
+
+/// Undo all: every change kept on the phone for this week, each with 🗑. Delete all drops them all, OK closes.
+struct UndoSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let s = model.state
+        let items = s.map { model.unsavedItems($0) } ?? []
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text([s?.weekTitle ?? "", s?.weekLabel ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                     + ". Tap 🗑 to remove a change from this phone. PSOhub isn't touched.")
+                    .font(.footnote).foregroundStyle(Theme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 6)
+                List {
+                    if let s {
+                        ForEach(items) { u in
+                            let t = model.unsavedText(s, u)
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if !t.sub.isEmpty { Text(t.sub).font(.caption).foregroundStyle(Theme.muted).lineLimit(1) }
+                                    Text(t.title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink).lineLimit(2)
+                                    Text(t.what).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                                }
+                                Spacer()
+                                Button { model.discard(u) } label: {
+                                    Image(systemName: "trash").font(.title3).frame(width: 44, height: 44)
+                                }
+                                .buttonStyle(.borderless).tint(Theme.accent)
+                                .accessibilityLabel("Remove this change")
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                HStack(spacing: 10) {
+                    Button { model.undoWeek() } label: {
+                        Text("Delete all (\(items.count))").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent).tint(Theme.accent)
+                    Button { dismiss() } label: {
+                        Text("OK").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent).tint(Theme.teal)
+                }
+                .padding(16)
+            }
+            .navigationTitle("Changes not in PSOhub yet")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .onChange(of: items.count) { _, n in
+            if n == 0 { dismiss(); model.toast("No changes are left on this phone for this week.") }
         }
     }
 }

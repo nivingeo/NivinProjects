@@ -100,6 +100,14 @@ enum Reminders {
     /// each time the app opens and whenever iOS lets the app refresh in the background.
     static func schedule() { Task { await scheduleNow() } }
 
+    /// Removes every reminder and background check the app set, for Reset app.
+    static func cancelAll() {
+        let c = UNUserNotificationCenter.current()
+        c.removeAllPendingNotificationRequests()
+        c.removeAllDeliveredNotifications()
+        BGTaskScheduler.shared.cancelAllTaskRequests()
+    }
+
     static func scheduleNow() async {
         let c = UNUserNotificationCenter.current()
         let waiting = await c.pendingNotificationRequests()
