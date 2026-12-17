@@ -5,8 +5,8 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "1.9.17"
-    CURRENT_PROJECT_VERSION: 17
+    MARKETING_VERSION: "1.9.18"
+    CURRENT_PROJECT_VERSION: 18
     SWIFT_VERSION: "5.0"
     PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
     APP_BUNDLE_ID: app.psotime.timesheet
@@ -31,6 +31,18 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: PSOTimesheet/Info.plist
         ENABLE_PREVIEWS: NO
+      configs:
+        Release:
+          # Optimise and strip the shipped build so the binary is hard to read.
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          SWIFT_COMPILATION_MODE: wholemodule
+          GCC_OPTIMIZATION_LEVEL: s
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_SWIFT_SYMBOLS: YES
+          STRIP_STYLE: "non-global"
+          COPY_PHASE_STRIP: NO
+          DEBUG_INFORMATION_FORMAT: "dwarf-with-dsym"
     info:
       path: PSOTimesheet/Info.plist
       properties:
