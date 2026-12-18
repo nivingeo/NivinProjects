@@ -1,7 +1,7 @@
 CFBundleIdentifier = app.psotime.timesheet.duo
 CFBundleDisplayName = PSO Duo
 CFBundleShortVersionString = 1.9.18
-CFBundleVersion = 25
+CFBundleVersion = 26
 DTSDKName = iphoneos27.3
 DTXcode = 2730
 MinimumOSVersion = 17.0
