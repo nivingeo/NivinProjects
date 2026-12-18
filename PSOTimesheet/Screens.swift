@@ -69,6 +69,7 @@ struct LoginView: View {
                     .font(.footnote).foregroundStyle(Theme.muted)
             }
             .padding(24)
+            .duoReadable()
         }
     }
 

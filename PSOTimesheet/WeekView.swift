@@ -5,6 +5,23 @@ struct WeekView: View {
     @State private var pressing = false
 
     var body: some View {
+#if DUO
+        // iPhone Duo: on a wide window (inner screen, or the outer screen turned sideways)
+        // the week and calendar sit on the left and the chosen day on the right.
+        GeometryReader { geo in
+            let wide = geo.size.width >= DuoLayout.wideFrom
+            VStack(spacing: 0) {
+                topBar
+                if !wide { modePicker }
+                if let s = model.state {
+                    if wide { DuoWeekBody(s: s, width: geo.size.width) }
+                    else if model.mode == .week { WeekBody(s: s) } else { MonthView() }
+                }
+                bottomBar
+            }
+        }
+        .overlay { ListeningOverlay(dictation: model.dictation) }
+#else
         VStack(spacing: 0) {
             topBar
             Picker("View", selection: $model.mode) {
@@ -19,7 +36,19 @@ struct WeekView: View {
             bottomBar
         }
         .overlay { ListeningOverlay(dictation: model.dictation) }
+#endif
     }
+
+#if DUO
+    var modePicker: some View {
+        Picker("View", selection: $model.mode) {
+            Text("Week").tag(ViewMode.week)
+            Text("Calendar").tag(ViewMode.month)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+#endif
 
     var topBar: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -149,77 +178,18 @@ struct WeekBody: View {
     let s: PageState
 
     var body: some View {
-        let day = model.selectedDay
-        let lines = s.lines
-        let shown = lines.filter { l in l.row < 0 || model.cellHours(l, day) > 0 || model.edits[CellKey(row: l.row, day: day)] != nil }
-        let others = lines.filter { l in !shown.contains { $0.row == l.row } }
-        let weekTotal = s.dayLabels.indices.reduce(0.0) { $0 + model.dayHours(s, $1) }
         ScrollView {
             VStack(spacing: 12) {
-                HStack {
-                    Button { model.changeWeek(-1) } label: { Image(systemName: "chevron.left").font(.title3.bold()) }
-                    Spacer()
-                    Text("Week total \(shortHours(weekTotal)) h").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
-                    Spacer()
-                    Button { model.changeWeek(1) } label: { Image(systemName: "chevron.right").font(.title3.bold()) }
-                }
-                .tint(Theme.teal)
-                .padding(.horizontal, 16)
+                WeekNav(s: s)
+                    .padding(.horizontal, 16)
                 if model.viewOnly(s) { ReadOnlyNote(s: s) }
                 dayStrip
-                if !s.dayLabels.isEmpty {
-                    HStack {
-                        Text(dayTitle(day)).font(.headline).foregroundStyle(Theme.ink)
-                        Spacer()
-                        Text("\(shortHours(model.dayHours(s, day))) h").font(.headline).foregroundStyle(Theme.teal)
-                    }
-                    .padding(.horizontal, 16)
-                }
-                let ro = model.viewOnly(s)
-                if lines.isEmpty {
-                    if ro {
-                        Text("No hours on this week").font(.subheadline).foregroundStyle(Theme.muted).padding(20)
-                    } else { emptyCard }
-                } else {
-                    VStack(spacing: 8) {
-                        if shown.isEmpty && (ro || model.unassigned(s, day).isEmpty) {
-                            Text(ro ? "No hours on this day." : "No hours on this day yet. Tap Add time, hold the mic, or pick a task below.")
-                                .font(.subheadline).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 4)
-                        }
-                        ForEach(shown) { l in EntryRow(s: s, line: l, day: day) }
-                        if !ro {
-                            UnassignedMeetings(s: s, day: day)
-                            ReuseCard(s: s, day: day)
-                        }
-                        if !others.isEmpty {
-                            if model.showAll || shown.isEmpty {
-                                ForEach(others) { l in EntryRow(s: s, line: l, day: day) }
-                            } else {
-                                Button("Show all \(others.count) other \(plural(others.count, "task", "tasks"))") { model.showAll = true }
-                                    .font(.subheadline.weight(.semibold)).tint(Theme.teal).padding(.vertical, 4)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-                if !ro {
-                    Button { model.sheet = .meetings } label: {
-                        Label("Add meetings from Outlook", systemImage: "calendar.badge.plus").frame(maxWidth: .infinity).padding(.vertical, 6)
-                    }
-                    .buttonStyle(.bordered).tint(Theme.teal).padding(.horizontal, 16)
-                }
-                if model.unsavedCount > 0 && s.fromPhone == 0 { unsavedBanner }
+                DayDetail(s: s)
                 Spacer(minLength: 20)
             }
             .padding(.top, 4)
         }
         .refreshable { await model.refresh() }
-    }
-
-    func dayTitle(_ d: Int) -> String {
-        guard let mon = s.mondayDate else { return d < s.dayLabels.count ? s.dayLabels[d] : "" }
-        return DateUtil.format(DateUtil.addDays(mon, d), "EEEE d MMMM")
     }
 
     var dayStrip: some View {
@@ -252,6 +222,88 @@ struct WeekBody: View {
             }
         }
         .padding(.horizontal, 12)
+    }
+
+}
+
+/// The week arrows with the week's total hours between them.
+struct WeekNav: View {
+    @EnvironmentObject var model: AppModel
+    let s: PageState
+
+    var body: some View {
+        let weekTotal = s.dayLabels.indices.reduce(0.0) { $0 + model.dayHours(s, $1) }
+        HStack {
+            Button { model.changeWeek(-1) } label: { Image(systemName: "chevron.left").font(.title3.bold()) }
+            Spacer()
+            Text("Week total \(shortHours(weekTotal)) h").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
+            Spacer()
+            Button { model.changeWeek(1) } label: { Image(systemName: "chevron.right").font(.title3.bold()) }
+        }
+        .tint(Theme.teal)
+    }
+}
+
+/// The chosen day: its title and hours, its entries, meetings without a line, Reuse, and the unsaved banner.
+struct DayDetail: View {
+    @EnvironmentObject var model: AppModel
+    let s: PageState
+
+    var body: some View {
+        let day = model.selectedDay
+        let lines = s.lines
+        let shown = lines.filter { l in l.row < 0 || model.cellHours(l, day) > 0 || model.edits[CellKey(row: l.row, day: day)] != nil }
+        let others = lines.filter { l in !shown.contains { $0.row == l.row } }
+        VStack(spacing: 12) {
+            if !s.dayLabels.isEmpty {
+                HStack {
+                    Text(dayTitle(day)).font(.headline).foregroundStyle(Theme.ink)
+                    Spacer()
+                    Text("\(shortHours(model.dayHours(s, day))) h").font(.headline).foregroundStyle(Theme.teal)
+                }
+                .padding(.horizontal, 16)
+            }
+            let ro = model.viewOnly(s)
+            if lines.isEmpty {
+                if ro {
+                    Text("No hours on this week").font(.subheadline).foregroundStyle(Theme.muted).padding(20)
+                } else { emptyCard }
+            } else {
+                VStack(spacing: 8) {
+                    if shown.isEmpty && (ro || model.unassigned(s, day).isEmpty) {
+                        Text(ro ? "No hours on this day." : "No hours on this day yet. Tap Add time, hold the mic, or pick a task below.")
+                            .font(.subheadline).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                    }
+                    ForEach(shown) { l in EntryRow(s: s, line: l, day: day) }
+                    if !ro {
+                        UnassignedMeetings(s: s, day: day)
+                        ReuseCard(s: s, day: day)
+                    }
+                    if !others.isEmpty {
+                        if model.showAll || shown.isEmpty {
+                            ForEach(others) { l in EntryRow(s: s, line: l, day: day) }
+                        } else {
+                            Button("Show all \(others.count) other \(plural(others.count, "task", "tasks"))") { model.showAll = true }
+                                .font(.subheadline.weight(.semibold)).tint(Theme.teal).padding(.vertical, 4)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            if !ro {
+                Button { model.sheet = .meetings } label: {
+                    Label("Add meetings from Outlook", systemImage: "calendar.badge.plus").frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .buttonStyle(.bordered).tint(Theme.teal).padding(.horizontal, 16)
+            }
+            if model.unsavedCount > 0 && s.fromPhone == 0 { unsavedBanner }
+        }
+    }
+
+    func dayTitle(_ d: Int) -> String {
+        guard let mon = s.mondayDate else { return d < s.dayLabels.count ? s.dayLabels[d] : "" }
+        return DateUtil.format(DateUtil.addDays(mon, d), "EEEE d MMMM")
     }
 
     var emptyCard: some View {
@@ -406,6 +458,16 @@ struct EntryRow: View {
 }
 
 struct MonthView: View {
+    var body: some View {
+        ScrollView {
+            MonthContent()
+                .padding(16)
+        }
+    }
+}
+
+/// The month calendar, its legend and the Load this month button.
+struct MonthContent: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
@@ -417,57 +479,54 @@ struct MonthView: View {
         let logged = days.compactMap { $0 }.reduce(0.0) { $0 + (model.knownHours($1) ?? 0) }
         let today = DateUtil.startOfDay(Date())
         let chosen: Date? = model.state?.mondayDate.map { DateUtil.addDays($0, model.selectedDay) }
-        ScrollView {
-            VStack(spacing: 12) {
-                HStack {
-                    Button { model.month = cal.date(byAdding: .month, value: -1, to: first) ?? first } label: { Image(systemName: "chevron.left").font(.title3.bold()) }
-                    Spacer()
-                    VStack(spacing: 2) {
-                        Text(DateUtil.format(first, "MMMM yyyy")).font(.headline)
-                        Text("\(shortHours(logged)) h logged").font(.caption).foregroundStyle(Theme.muted)
-                    }
-                    Spacer()
-                    Button { model.month = cal.date(byAdding: .month, value: 1, to: first) ?? first } label: { Image(systemName: "chevron.right").font(.title3.bold()) }
+        VStack(spacing: 12) {
+            HStack {
+                Button { model.month = cal.date(byAdding: .month, value: -1, to: first) ?? first } label: { Image(systemName: "chevron.left").font(.title3.bold()) }
+                Spacer()
+                VStack(spacing: 2) {
+                    Text(DateUtil.format(first, "MMMM yyyy")).font(.headline)
+                    Text("\(shortHours(logged)) h logged").font(.caption).foregroundStyle(Theme.muted)
                 }
-                .tint(Theme.teal)
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
-                    ForEach(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], id: \.self) {
-                        Text($0).font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
-                    }
-                    ForEach(days.indices, id: \.self) { i in
-                        if let d = days[i] {
-                            let h = model.knownHours(d)
-                            let isChosen = chosen.map { DateUtil.daysBetween($0, d) == 0 } ?? false
-                            let edited = isEdited(d)
-                            Button { model.openDate(d) } label: {
-                                VStack(spacing: 2) {
-                                    Text(DateUtil.format(d, "d")).font(.subheadline.weight(.semibold))
-                                    Text(h.map { shortHours($0) + (edited ? "•" : "") } ?? " ").font(.caption2)
-                                }
-                                .foregroundStyle(isChosen ? .white : Theme.ink)
-                                .frame(maxWidth: .infinity, minHeight: 46)
-                                .background(RoundedRectangle(cornerRadius: 10).fill(isChosen ? Theme.teal : fill(h)))
-                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.accent, lineWidth: DateUtil.daysBetween(today, d) == 0 ? 2 : 0))
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            Color.clear.frame(minHeight: 46)
-                        }
-                    }
-                }
-                HStack(spacing: 14) {
-                    legend(Theme.full, "8 h or more")
-                    legend(Theme.part, "Part day")
-                    legend(.white, "• not saved")
-                }
-                .font(.caption).foregroundStyle(Theme.muted)
-                Button { model.loadMonth() } label: {
-                    Label("Load this month from PSOhub", systemImage: "arrow.down.circle").frame(maxWidth: .infinity).padding(.vertical, 6)
-                }
-                .buttonStyle(.bordered).tint(Theme.teal)
-                Text("Tap a day to open it. Days the app hasn't opened yet show no hours.").font(.caption).foregroundStyle(Theme.muted)
+                Spacer()
+                Button { model.month = cal.date(byAdding: .month, value: 1, to: first) ?? first } label: { Image(systemName: "chevron.right").font(.title3.bold()) }
             }
-            .padding(16)
+            .tint(Theme.teal)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
+                ForEach(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], id: \.self) {
+                    Text($0).font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
+                }
+                ForEach(days.indices, id: \.self) { i in
+                    if let d = days[i] {
+                        let h = model.knownHours(d)
+                        let isChosen = chosen.map { DateUtil.daysBetween($0, d) == 0 } ?? false
+                        let edited = isEdited(d)
+                        Button { model.openDate(d) } label: {
+                            VStack(spacing: 2) {
+                                Text(DateUtil.format(d, "d")).font(.subheadline.weight(.semibold))
+                                Text(h.map { shortHours($0) + (edited ? "•" : "") } ?? " ").font(.caption2)
+                            }
+                            .foregroundStyle(isChosen ? .white : Theme.ink)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(isChosen ? Theme.teal : fill(h)))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.accent, lineWidth: DateUtil.daysBetween(today, d) == 0 ? 2 : 0))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Color.clear.frame(minHeight: 46)
+                    }
+                }
+            }
+            HStack(spacing: 14) {
+                legend(Theme.full, "8 h or more")
+                legend(Theme.part, "Part day")
+                legend(.white, "• not saved")
+            }
+            .font(.caption).foregroundStyle(Theme.muted)
+            Button { model.loadMonth() } label: {
+                Label("Load this month from PSOhub", systemImage: "arrow.down.circle").frame(maxWidth: .infinity).padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered).tint(Theme.teal)
+            Text("Tap a day to open it. Days the app hasn't opened yet show no hours.").font(.caption).foregroundStyle(Theme.muted)
         }
     }
 

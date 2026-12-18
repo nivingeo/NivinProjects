@@ -12,6 +12,13 @@ struct PSOTimesheetApp: App {
             RootView()
                 .environmentObject(model)
                 .onAppear {
+#if DUO && DEBUG
+                    // Simulator screenshots of the Duo layout: a sample week, no PSOhub, no prompts.
+                    if ProcessInfo.processInfo.arguments.contains("-duoDemo") {
+                        if model.state == nil { model.loadDuoDemo() }
+                        return
+                    }
+#endif
                     if model.state == nil { model.start() }
                     UNUserNotificationCenter.current().delegate = ReminderDelegate.shared
                     Task { await Reminders.start() }
@@ -187,4 +194,13 @@ struct Chrome: ViewModifier {
 
 extension View {
     func chrome(alerts: Bool) -> some View { modifier(Chrome(alerts: alerts)) }
+
+    /// iPhone Duo: keeps a form a comfortable width on the wide inner screen. Does nothing in the normal build.
+    @ViewBuilder func duoReadable(_ width: CGFloat = 540) -> some View {
+#if DUO
+        self.frame(maxWidth: width).frame(maxWidth: .infinity)
+#else
+        self
+#endif
+    }
 }
