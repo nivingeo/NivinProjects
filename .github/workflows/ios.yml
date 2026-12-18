@@ -125,6 +125,8 @@ jobs:
           mkdir -p duo-shots
           xcrun simctl list devicetypes | tee duo-shots/devicetypes.txt
           xcrun simctl list runtimes | tee duo-shots/runtimes.txt
+          xcrun simctl help > duo-shots/simctl-help.txt 2>&1 || true
+          grep -iE "fold|posture|hinge|display" duo-shots/simctl-help.txt || true
           xcodebuild -project PSOTimesheet.xcodeproj -target PSOTimesheetDuo \
             -configuration Debug -sdk iphonesimulator ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             SYMROOT="$RUNNER_TEMP/duosim" OBJROOT="$RUNNER_TEMP/duosim-obj" \
@@ -140,13 +142,19 @@ jobs:
             xcrun simctl install "$UDID" "$APP"
             xcrun simctl launch "$UDID" app.psotime.timesheet.duo -duoDemo
             sleep 8
-            xcrun simctl io "$UDID" screenshot "duo-shots/$NAME.png"
+            # iPhone Duo has two displays (outer and inner): take a picture of each.
+            DISPLAYS=$(xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/probe.png" 2>&1 | grep -oE -- '--display=[0-9]+' | cut -d= -f2 || true)
+            if [ -z "$DISPLAYS" ]; then
+              cp "$RUNNER_TEMP/probe.png" "duo-shots/$NAME.png" || true
+            else
+              for D in $DISPLAYS; do xcrun simctl io "$UDID" screenshot --display="$D" "duo-shots/$NAME-display$D.png" || true; done
+            fi
             xcrun simctl shutdown "$UDID" || true
           }
           DUO=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; t=[x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if 'Duo' in x['name']]; print(t[0] if t else '')")
           if [ -n "$DUO" ]; then shoot iphone-duo "$DUO"; else echo "No iPhone Duo simulator on this runner"; fi
           PHONE=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; t=[x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if x['name'].startswith('iPhone') and 'Duo' not in x['name']]; print(t[-1] if t else '')")
-          [ -n "$PHONE" ] && shoot ordinary-iphone "$PHONE"
+          [ -n "$PHONE" ] && shoot ordinary-iphone "$PHONE" || true
           ls -l duo-shots
       - name: Keep the Duo IPA
         uses: actions/upload-artifact@v4
