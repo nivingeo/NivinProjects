@@ -24,6 +24,9 @@ struct PSOTimesheetApp: App {
                     Task { await Reminders.start() }
                 }
                 .onChange(of: phase) { _, now in
+#if DUO && DEBUG
+                    if ProcessInfo.processInfo.arguments.contains("-duoDemo") { return }
+#endif
                     if now == .active { model.becameActive() }
                     if now == .background { Reminders.schedule() }
                 }

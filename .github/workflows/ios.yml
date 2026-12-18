@@ -126,6 +126,9 @@ jobs:
           xcrun simctl list devicetypes | tee duo-shots/devicetypes.txt
           xcrun simctl list runtimes | tee duo-shots/runtimes.txt
           xcrun simctl help > duo-shots/simctl-help.txt 2>&1 || true
+          xcrun simctl help ui > duo-shots/simctl-help-ui.txt 2>&1 || true
+          xcrun simctl help io > duo-shots/simctl-help-io.txt 2>&1 || true
+          cat duo-shots/simctl-help-ui.txt
           grep -iE "fold|posture|hinge|display" duo-shots/simctl-help.txt || true
           xcodebuild -project PSOTimesheet.xcodeproj -target PSOTimesheetDuo \
             -configuration Debug -sdk iphonesimulator ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
@@ -140,6 +143,7 @@ jobs:
             xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b
             xcrun simctl status_bar "$UDID" override --time 9:41 --batteryState charged --batteryLevel 100 || true
             xcrun simctl install "$UDID" "$APP"
+            xcrun simctl ui "$UDID" > "duo-shots/$NAME-ui-options.txt" 2>&1 || true
             xcrun simctl launch "$UDID" app.psotime.timesheet.duo -duoDemo
             sleep 8
             # iPhone Duo has two displays (outer and inner): take a picture of each.
@@ -149,6 +153,12 @@ jobs:
             else
               for D in $DISPLAYS; do xcrun simctl io "$UDID" screenshot --display="$D" "duo-shots/$NAME-display$D.png" || true; done
             fi
+            for OPT in $(grep -oiE '\b(fold|unfold|posture|hinge|open|closed?)[a-z_-]*' duo-shots/simctl-help-ui.txt | sort -u); do
+              echo "trying ui option $OPT"
+              for VAL in open unfolded unfold flat; do xcrun simctl ui "$UDID" "$OPT" "$VAL" 2>&1 && break; done
+            done
+            sleep 6
+            for D in $DISPLAYS; do xcrun simctl io "$UDID" screenshot --display="$D" "duo-shots/$NAME-after-display$D.png" || true; done
             xcrun simctl shutdown "$UDID" || true
           }
           DUO=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; t=[x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if 'Duo' in x['name']]; print(t[0] if t else '')")
