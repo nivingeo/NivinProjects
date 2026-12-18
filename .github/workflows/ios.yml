@@ -153,10 +153,16 @@ jobs:
             else
               for D in $DISPLAYS; do xcrun simctl io "$UDID" screenshot --display="$D" "duo-shots/$NAME-display$D.png" || true; done
             fi
-            for OPT in $(grep -oiE '\b(fold|unfold|posture|hinge|open|closed?)[a-z_-]*' duo-shots/simctl-help-ui.txt | sort -u); do
-              echo "trying ui option $OPT"
-              for VAL in open unfolded unfold flat; do xcrun simctl ui "$UDID" "$OPT" "$VAL" 2>&1 && break; done
-            done
+            # Open the Duo: switch the outer screen off and the inner screen on, then take pictures again.
+            if [ -n "$DISPLAYS" ]; then
+              OUTER=$(xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/probe2.png" 2>&1 | grep -E -- '--display=' | sort -t'x' -k2 -n | head -1 | grep -oE -- '--display=[0-9]+' | cut -d= -f2 || true)
+              for D in $DISPLAYS; do
+                if [ "$D" = "$OUTER" ]; then xcrun simctl io "$UDID" screenConfig --display="$D" power off || true
+                else xcrun simctl io "$UDID" screenConfig --display="$D" power on || true; fi
+              done
+              sleep 8
+              xcrun simctl launch "$UDID" app.psotime.timesheet.duo -duoDemo || true
+            fi
             sleep 6
             for D in $DISPLAYS; do xcrun simctl io "$UDID" screenshot --display="$D" "duo-shots/$NAME-after-display$D.png" || true; done
             xcrun simctl shutdown "$UDID" || true
@@ -165,6 +171,15 @@ jobs:
           if [ -n "$DUO" ]; then shoot iphone-duo "$DUO"; else echo "No iPhone Duo simulator on this runner"; fi
           PHONE=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; t=[x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if x['name'].startswith('iPhone') and 'Duo' not in x['name']]; print(t[-1] if t else '')")
           [ -n "$PHONE" ] && shoot ordinary-iphone "$PHONE" || true
+          # Two-column check on a wide window: the same Debug app built for iPhone and iPad, on an iPad mini.
+          xcodebuild -project PSOTimesheet.xcodeproj -target PSOTimesheetDuo \
+            -configuration Debug -sdk iphonesimulator ARCHS=arm64 ONLY_ACTIVE_ARCH=YES TARGETED_DEVICE_FAMILY=1,2 \
+            SYMROOT="$RUNNER_TEMP/duosim2" OBJROOT="$RUNNER_TEMP/duosim2-obj" \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO build > duo-shots/sim-build-ipad.log 2>&1 && {
+            APP="$RUNNER_TEMP/duosim2/Debug-iphonesimulator/PSOTimesheetDuo.app"
+            IPAD=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; t=[x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if x['name'].startswith('iPad mini')]; print(t[-1] if t else '')")
+            [ -n "$IPAD" ] && shoot wide-window-ipad-mini "$IPAD" || true
+          }
           ls -l duo-shots
       - name: Keep the Duo IPA
         uses: actions/upload-artifact@v4
