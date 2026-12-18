@@ -66,7 +66,7 @@ struct DayList: View {
                                 .frame(width: 40, alignment: .leading)
                             Text(date.map { DateUtil.format($0, "d MMM") } ?? "").font(.subheadline)
                             Spacer(minLength: 4)
-                            Text(shortHours(h) + " h" + (edited ? " •" : ""))
+                            Text((h > 0 ? shortHours(h) + " h" : "–") + (edited ? " •" : ""))
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                         }
                         GeometryReader { g in

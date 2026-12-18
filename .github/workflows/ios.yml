@@ -153,16 +153,8 @@ jobs:
             else
               for D in $DISPLAYS; do xcrun simctl io "$UDID" screenshot --display="$D" "duo-shots/$NAME-display$D.png" || true; done
             fi
-            # Open the Duo: switch the outer screen off and the inner screen on, then take pictures again.
-            if [ -n "$DISPLAYS" ]; then
-              OUTER=$(xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/probe2.png" 2>&1 | grep -E -- '--display=' | sort -t'x' -k2 -n | head -1 | grep -oE -- '--display=[0-9]+' | cut -d= -f2 || true)
-              for D in $DISPLAYS; do
-                if [ "$D" = "$OUTER" ]; then xcrun simctl io "$UDID" screenConfig --display="$D" power off || true
-                else xcrun simctl io "$UDID" screenConfig --display="$D" power on || true; fi
-              done
-              sleep 8
-              xcrun simctl launch "$UDID" app.psotime.timesheet.duo -duoDemo || true
-            fi
+            # simctl has no way to open (unfold) the simulated Duo, so the inner screen stays dark here;
+            # the wide-window check below shows the two-column layout instead.
             sleep 6
             for D in $DISPLAYS; do xcrun simctl io "$UDID" screenshot --display="$D" "duo-shots/$NAME-after-display$D.png" || true; done
             xcrun simctl shutdown "$UDID" || true
