@@ -177,7 +177,16 @@ jobs:
             SYMROOT="$RUNNER_TEMP/duosim2" OBJROOT="$RUNNER_TEMP/duosim2-obj" \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO build > duo-shots/sim-build-ipad.log 2>&1 && {
             APP="$RUNNER_TEMP/duosim2/Debug-iphonesimulator/PSOTimesheetDuo.app"
-            IPAD=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; t=[x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if x['name'].startswith('iPad mini')]; print(t[-1] if t else '')")
+            # Newest iPad mini that the newest general iOS runtime supports.
+            read RT IPAD < <(xcrun simctl list runtimes -j | python3 -c "
+          import json,sys
+          rs=[r for r in json.load(sys.stdin)['runtimes'] if r['platform']=='iOS' and r['isAvailable']]
+          rs.sort(key=lambda r:[int(p) for p in r['version'].split('.')])
+          for r in reversed(rs):
+              m=[d['identifier'] for d in r.get('supportedDeviceTypes',[]) if d['name'].startswith('iPad mini')]
+              if m: print(r['identifier'], m[-1]); break
+          ")
+            echo "iPad: $IPAD on $RT"
             [ -n "$IPAD" ] && shoot wide-window-ipad-mini "$IPAD" || true
           }
           ls -l duo-shots
